@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sce-photonics-lab"
+version = "0.1.0"
+description = "Structural Coherence Engine applications to optical fields and photonic circuits."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+  { name = "Eric P." }
+]
+dependencies = [
+  "numpy>=2.0",
+  "scipy>=1.14",
+  "matplotlib>=3.9",
+  "networkx>=3.3",
+  "pytest>=8.3",
+  "jupyter>=1.1"
+]
+
+[tool.setuptools.packages.find]
+include = ["sce_photonics*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
