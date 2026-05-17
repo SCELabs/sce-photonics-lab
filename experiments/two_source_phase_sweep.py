@@ -6,6 +6,7 @@ from typing import Sequence
 
 import numpy as np
 
+from sce_photonics.adapters.sce_adapter import analyze_field, is_available as sce_is_available
 from sce_photonics.field.metrics import compute_field_metrics
 from sce_photonics.field.simulator import FieldSimulator2D
 from sce_photonics.field.sources import WaveSource
@@ -14,7 +15,12 @@ from sce_photonics.field.visualization import plot_field_summary
 from experiments.result_utils import write_csv_rows
 
 
-def run_phase_sweep(num_steps: int = 41, grid_points: int = 121) -> list[dict[str, float | str]]:
+def run_phase_sweep(
+    num_steps: int = 41,
+    grid_points: int = 121,
+    use_sce: bool = False,
+    sce_mode: str = "structural",
+) -> list[dict[str, float | str]]:
     simulator = FieldSimulator2D(
         x_bounds=(-2.0, 2.0),
         y_bounds=(-2.0, 2.0),
@@ -41,6 +47,22 @@ def run_phase_sweep(num_steps: int = 41, grid_points: int = 121) -> list[dict[st
                 "fragmentation_risk": metrics.fragmentation_risk,
             }
         )
+        if use_sce:
+            sce_analysis = analyze_field(
+                result.field,
+                {
+                    "source_count": 2,
+                    "normalized_intensity_entropy": metrics.normalized_intensity_entropy,
+                    "phase_coherence": metrics.phase_coherence,
+                    "integration_score": metrics.integration_score,
+                    "collapse_risk": metrics.collapse_risk,
+                    "fragmentation_risk": metrics.fragmentation_risk,
+                    "sce_mode": sce_mode,
+                },
+            )
+            rows[-1]["sce_regime"] = str(sce_analysis["regime"])
+            rows[-1]["sce_confidence"] = float(sce_analysis["metrics"].get("confidence", 0.0))
+            rows[-1]["sce_available"] = str(sce_is_available())
     return rows
 
 
@@ -88,8 +110,10 @@ def run_experiment(
     grid_points: int = 121,
     save_plots: bool = False,
     plot_dir: Path = Path("results/phase_sweep"),
+    use_sce: bool = False,
+    sce_mode: str = "structural",
 ) -> list[dict[str, float | str]]:
-    rows = run_phase_sweep(num_steps=num_steps, grid_points=grid_points)
+    rows = run_phase_sweep(num_steps=num_steps, grid_points=grid_points, use_sce=use_sce, sce_mode=sce_mode)
     write_csv_rows(output_csv, rows)
     if save_plots:
         save_phase_sweep_plots(rows, output_dir=plot_dir, grid_points=grid_points)
@@ -117,6 +141,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("results/phase_sweep"),
         help="Directory for saved plots.",
     )
+    parser.add_argument(
+        "--use-sce",
+        action="store_true",
+        help="Use installed sce-engine adapter when available.",
+    )
+    parser.add_argument(
+        "--sce-mode",
+        type=str,
+        default="structural",
+        help="SCE predict mode: structural or system.",
+    )
     return parser
 
 
@@ -129,6 +164,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         grid_points=args.grid_points,
         save_plots=args.save_plots,
         plot_dir=args.plot_dir,
+        use_sce=args.use_sce,
+        sce_mode=args.sce_mode,
     )
     return 0
 

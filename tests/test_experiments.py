@@ -2,6 +2,7 @@ import csv
 from pathlib import Path
 import uuid
 
+import experiments.two_source_phase_sweep as phase_module
 from experiments.random_source_ensemble import main as random_main
 from experiments.random_source_ensemble import run_random_ensemble
 from experiments.two_source_phase_sweep import main as phase_main
@@ -82,3 +83,31 @@ def test_experiment_scripts_run_without_plotting() -> None:
     assert random_rc == 0
     assert phase_output.exists()
     assert random_output.exists()
+
+
+def test_phase_sweep_can_use_mocked_sce_adapter(monkeypatch) -> None:
+    output_csv = _workspace_test_dir() / "phase_sce.csv"
+
+    def _fake_analyze_field(field, metrics):
+        return {
+            "regime": "unity",
+            "metrics": {"confidence": 0.9},
+            "risks": {"collapse_risk": 0.1, "fragmentation_risk": 0.1},
+            "raw_result": {"mocked": True},
+        }
+
+    monkeypatch.setattr(phase_module, "analyze_field", _fake_analyze_field)
+    monkeypatch.setattr(phase_module, "sce_is_available", lambda: True)
+
+    rows = run_phase_experiment(
+        output_csv=output_csv,
+        num_steps=4,
+        grid_points=31,
+        save_plots=False,
+        use_sce=True,
+    )
+
+    assert len(rows) == 4
+    assert rows[0]["sce_regime"] == "unity"
+    assert rows[0]["sce_confidence"] == 0.9
+    assert rows[0]["sce_available"] == "True"
