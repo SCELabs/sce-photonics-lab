@@ -76,3 +76,26 @@ Phase 1 MVP is complete:
 - Basic visualization helpers
 - Reproducible Phase 1B experiment harness for coherence sweeps
 - Phase 1C SCE adapter integration with expanded photonics-native metric bridge
+
+## Phase 2 Circuit Graphs
+
+Phase 2 starts with a lightweight photonic circuit graph layer:
+- Typed circuit components (`Waveguide`, `Splitter`, `Coupler`, `Resonator`, `PhaseShifter`, `Detector`)
+- Directed component connections with validated `loss`, `phase_shift`, and `coupling`
+- Deterministic structural metrics:
+  - `component_count`, `connection_count`, `edge_density`
+  - `average_loss`, `average_phase_shift`, `average_coupling`, `phase_variance`
+  - `detector_count`, `resonator_count`, `phase_shifter_count`
+- Circuit feature mapping into SCE input space for early structural regime analysis
+
+Run the Phase 2 graph demo:
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.circuit_graph_demo --output results/circuit_graph_demo.csv
+```
+
+Run with SCE adapter:
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.circuit_graph_demo --use-sce --sce-mode system --output results/circuit_graph_demo.csv
+```

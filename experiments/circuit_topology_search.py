@@ -1,0 +1,505 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+
+from experiments.result_utils import write_csv_rows
+from sce_photonics.adapters.sce_adapter import analyze_features
+from sce_photonics.circuits.components import Coupler, Detector, PhaseShifter, Resonator, Splitter, Waveguide
+from sce_photonics.circuits.graph import PhotonicCircuitGraph
+from sce_photonics.circuits.simulation import circuit_metrics_to_feature_map, compute_circuit_metrics
+
+VALID_TARGET_REGIMES = {"any", "unity_like", "boundary_like", "fragmentation_like"}
+VALID_GENERATOR_BIASES = {"random", "coherent", "boundary", "fragmented"}
+
+
+def _component_builder(component_type: str):
+    mapping = {
+        "waveguide": Waveguide,
+        "splitter": Splitter,
+        "coupler": Coupler,
+        "resonator": Resonator,
+        "phase_shifter": PhaseShifter,
+        "detector": Detector,
+    }
+    return mapping[component_type]
+
+
+def _edge_params(rng: np.random.Generator, generator_bias: str) -> tuple[float, float, float]:
+    if generator_bias == "coherent":
+        return (
+            float(rng.uniform(0.0, 0.08)),
+            float(rng.uniform(-0.25, 0.25)),
+            float(rng.uniform(0.82, 1.0)),
+        )
+    if generator_bias == "boundary":
+        return (
+            float(rng.uniform(0.08, 0.25)),
+            float(rng.uniform(-1.0, 1.0)),
+            float(rng.uniform(0.58, 0.90)),
+        )
+    if generator_bias == "fragmented":
+        return (
+            float(rng.uniform(0.20, 0.65)),
+            float(rng.uniform(-np.pi, np.pi)),
+            float(rng.uniform(0.20, 0.68)),
+        )
+    return (
+        float(rng.uniform(0.0, 0.55)),
+        float(rng.uniform(-np.pi, np.pi)),
+        float(rng.uniform(0.25, 1.0)),
+    )
+
+
+def generate_random_circuit(rng: np.random.Generator, circuit_id: str, generator_bias: str = "random") -> PhotonicCircuitGraph:
+    if generator_bias not in VALID_GENERATOR_BIASES:
+        raise ValueError(f"Unsupported generator_bias: {generator_bias}")
+    graph = PhotonicCircuitGraph()
+
+    if generator_bias == "coherent":
+        component_count = int(rng.integers(5, 12))
+    elif generator_bias == "boundary":
+        component_count = int(rng.integers(7, 15))
+    elif generator_bias == "fragmented":
+        component_count = int(rng.integers(10, 18))
+    else:
+        component_count = int(rng.integers(5, 17))
+
+    # Ensure at least one detector for measurable output nodes.
+    if generator_bias == "coherent":
+        type_pool = ["waveguide", "coupler", "resonator", "phase_shifter"]
+    elif generator_bias == "boundary":
+        type_pool = ["waveguide", "splitter", "coupler", "phase_shifter", "resonator"]
+    elif generator_bias == "fragmented":
+        type_pool = ["waveguide", "splitter", "coupler", "phase_shifter"]
+    else:
+        type_pool = ["waveguide", "splitter", "coupler", "resonator", "phase_shifter"]
+    component_types = [str(rng.choice(type_pool)) for _ in range(component_count - 1)]
+    component_types.append("detector")
+    rng.shuffle(component_types)
+
+    component_ids: list[str] = []
+    for idx, component_type in enumerate(component_types):
+        component_id = f"{circuit_id}_n{idx}"
+        builder = _component_builder(component_type)
+        graph.add_component(builder(component_id=component_id))
+        component_ids.append(component_id)
+
+    used_edges: set[tuple[str, str]] = set()
+
+    def add_edge(source_id: str, target_id: str) -> None:
+        edge_key = (source_id, target_id)
+        if source_id == target_id or edge_key in used_edges:
+            return
+        loss, phase_shift, coupling = _edge_params(rng, generator_bias=generator_bias)
+        used_edges.add(edge_key)
+        graph.connect(
+            source_id,
+            target_id,
+            loss=loss,
+            phase_shift=phase_shift,
+            coupling=coupling,
+        )
+
+    # Build a backbone so every circuit has a coherent base path.
+    for idx in range(len(component_ids) - 1):
+        add_edge(component_ids[idx], component_ids[idx + 1])
+
+    if generator_bias == "coherent" and len(component_ids) >= 4:
+        add_edge(component_ids[-2], component_ids[1])
+        add_edge(component_ids[-1], component_ids[0])
+
+    max_edges = component_count * (component_count - 1)
+    if generator_bias == "coherent":
+        min_edges = max(component_count - 1, int(component_count * 1.0))
+        max_target_edges = min(max_edges, int(component_count * 1.6))
+    elif generator_bias == "boundary":
+        min_edges = max(component_count, int(component_count * 1.6))
+        max_target_edges = min(max_edges, int(component_count * 2.6))
+    elif generator_bias == "fragmented":
+        min_edges = max(component_count + 1, int(component_count * 2.0))
+        max_target_edges = min(max_edges, int(component_count * 3.2))
+    else:
+        min_edges = component_count
+        max_target_edges = min(max_edges, component_count * 3)
+
+    if max_target_edges < min_edges:
+        max_target_edges = min_edges
+    target_edges = int(rng.integers(min_edges, max_target_edges + 1))
+    attempts = 0
+    while len(used_edges) < target_edges and attempts < target_edges * 12:
+        src = component_ids[int(rng.integers(0, len(component_ids)))]
+        dst = component_ids[int(rng.integers(0, len(component_ids)))]
+        add_edge(src, dst)
+        attempts += 1
+
+    return graph
+
+
+def _serialize_circuit_graph(circuit: PhotonicCircuitGraph) -> dict[str, object]:
+    return {
+        "components": [
+            {
+                "component_id": component.component_id,
+                "component_type": component.component_type,
+                "parameters": dict(component.parameters),
+            }
+            for component in circuit.components()
+        ],
+        "connections": [
+            {
+                "source_id": edge.source_id,
+                "target_id": edge.target_id,
+                "loss": edge.loss,
+                "phase_shift": edge.phase_shift,
+                "coupling": edge.coupling,
+            }
+            for edge in circuit.connections()
+        ],
+    }
+
+
+def _deserialize_circuit_graph(payload: dict[str, object]) -> PhotonicCircuitGraph:
+    graph = PhotonicCircuitGraph()
+    for component_payload in payload.get("components", []):
+        component_map = dict(component_payload)
+        builder = _component_builder(str(component_map["component_type"]))
+        graph.add_component(builder(component_id=str(component_map["component_id"]), parameters=dict(component_map.get("parameters", {}))))
+    for edge_payload in payload.get("connections", []):
+        edge_map = dict(edge_payload)
+        graph.connect(
+            str(edge_map["source_id"]),
+            str(edge_map["target_id"]),
+            loss=float(edge_map["loss"]),
+            phase_shift=float(edge_map["phase_shift"]),
+            coupling=float(edge_map["coupling"]),
+        )
+    return graph
+
+
+def _draw_circuit_graph(circuit: PhotonicCircuitGraph, output_path: Path, layout_seed: int) -> None:
+    import matplotlib.pyplot as plt
+    import networkx as nx
+
+    nx_graph = circuit.to_networkx()
+    pos = nx.spring_layout(nx_graph, seed=layout_seed)
+    labels = {node: str(nx_graph.nodes[node].get("component_type", node)) for node in nx_graph.nodes}
+    edge_labels = {
+        (u, v): f"k={float(attrs.get('coupling', 0.0)):.2f}"
+        for u, v, attrs in nx_graph.edges(data=True)
+    }
+
+    fig, ax = plt.subplots(figsize=(8.0, 6.0), constrained_layout=True)
+    nx.draw_networkx_nodes(nx_graph, pos, ax=ax, node_size=800, node_color="#d9ecff", edgecolors="#1f4e79")
+    nx.draw_networkx_edges(nx_graph, pos, ax=ax, arrows=True, arrowstyle="-|>", arrowsize=16, width=1.4, edge_color="#3c4858")
+    nx.draw_networkx_labels(nx_graph, pos, labels=labels, ax=ax, font_size=8)
+    nx.draw_networkx_edge_labels(nx_graph, pos, edge_labels=edge_labels, ax=ax, font_size=7)
+    ax.set_axis_off()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=150)
+    plt.close(fig)
+
+
+def save_top_ranked_visualizations(
+    rows: list[dict[str, object]],
+    output_dir: Path,
+    top_n: int,
+    layout_seed: int,
+) -> list[Path]:
+    saved_paths: list[Path] = []
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for row in rows[:top_n]:
+        circuit_payload = json.loads(str(row["circuit_graph_json"]))
+        circuit = _deserialize_circuit_graph(circuit_payload)
+        rank = int(row["rank"])
+        circuit_id = str(row["circuit_id"])
+        image_path = output_dir / f"rank_{rank:02d}_{circuit_id}.png"
+        _draw_circuit_graph(circuit, output_path=image_path, layout_seed=layout_seed + rank)
+        saved_paths.append(image_path)
+    return saved_paths
+
+
+def run_search(
+    num_circuits: int = 200,
+    seed: int = 6060,
+    sce_mode: str = "system",
+    adapter_profile: str = "default",
+    target_regime: str = "any",
+    generator_bias: str = "random",
+) -> list[dict[str, object]]:
+    if target_regime not in VALID_TARGET_REGIMES:
+        raise ValueError(f"Unsupported target_regime: {target_regime}")
+    if generator_bias not in VALID_GENERATOR_BIASES:
+        raise ValueError(f"Unsupported generator_bias: {generator_bias}")
+
+    rng = np.random.default_rng(seed)
+    rows: list[dict[str, object]] = []
+
+    for idx in range(num_circuits):
+        circuit_id = f"c{idx:04d}"
+        circuit = generate_random_circuit(rng, circuit_id=circuit_id, generator_bias=generator_bias)
+        metrics = compute_circuit_metrics(circuit)
+        feature_map = circuit_metrics_to_feature_map(metrics)
+        feature_map["case_name"] = circuit_id
+        feature_map["target"] = circuit_id
+        feature_map["sce_mode"] = sce_mode
+        feature_map["adapter_profile"] = adapter_profile
+
+        analysis = analyze_features(feature_map, mode=sce_mode, profile=adapter_profile, debug=True)
+        predictor = dict(analysis.get("predictor_input_dict", {}))
+        sce_confidence = float(analysis.get("metrics", {}).get("confidence", 0.0))
+        photonic_confidence = float(analysis.get("photonic_confidence", 0.0))
+        combined_confidence = 0.5 * (sce_confidence + photonic_confidence)
+
+        rows.append(
+            {
+                "circuit_id": circuit_id,
+                "seed": seed,
+                "component_count": metrics.component_count,
+                "connection_count": metrics.connection_count,
+                "edge_density": metrics.edge_density,
+                "average_loss": metrics.average_loss,
+                "average_phase_shift": metrics.average_phase_shift,
+                "average_coupling": metrics.average_coupling,
+                "phase_variance": metrics.phase_variance,
+                "detector_count": metrics.detector_count,
+                "resonator_count": metrics.resonator_count,
+                "phase_shifter_count": metrics.phase_shifter_count,
+                "sce_regime": str(analysis.get("regime", "unknown")),
+                "sce_behavior": str(analysis.get("metrics", {}).get("behavior", "unknown")),
+                "sce_confidence": sce_confidence,
+                "photonic_regime": str(analysis.get("photonic_regime", "boundary_like")),
+                "photonic_confidence": photonic_confidence,
+                "photonic_policy_reason": str(analysis.get("photonic_policy_reason", "")),
+                "combined_confidence": combined_confidence,
+                "sce_input_faces": int(predictor.get("faces", 0)),
+                "sce_input_geometry": str(predictor.get("geometry", "")),
+                "sce_input_mutation": float(predictor.get("mutation", 0.0)),
+                "sce_input_expansion": float(predictor.get("expansion", 0.0)),
+                "sce_input_collapse": float(predictor.get("collapse", 0.0)),
+                "sce_input_noise": float(predictor.get("noise", 0.0)),
+                "circuit_graph_json": json.dumps(_serialize_circuit_graph(circuit), separators=(",", ":")),
+                "target_regime": target_regime,
+                "generator_bias": generator_bias,
+            }
+        )
+
+    if target_regime == "any":
+        rows.sort(
+            key=lambda row: (
+                float(row["photonic_confidence"]),
+                float(row["combined_confidence"]),
+                float(row["sce_confidence"]),
+            ),
+            reverse=True,
+        )
+    else:
+        rows.sort(
+            key=lambda row: (
+                1 if str(row["photonic_regime"]) == target_regime else 0,
+                float(row["photonic_confidence"]),
+                float(row["combined_confidence"]),
+                float(row["sce_confidence"]),
+            ),
+            reverse=True,
+        )
+
+    for rank, row in enumerate(rows, start=1):
+        row["rank"] = rank
+        row["is_top_10"] = "True" if rank <= 10 else "False"
+        row["target_match"] = "True" if (target_regime != "any" and str(row["photonic_regime"]) == target_regime) else "False"
+    return rows
+
+
+def _build_report(
+    rows: list[dict[str, object]],
+    num_circuits: int,
+    seed: int,
+    sce_mode: str,
+    output_csv: Path,
+    target_regime: str,
+    generator_bias: str,
+    visualization_paths: Sequence[Path],
+) -> str:
+    if not rows:
+        return "# Circuit Topology Search Report\n\nNo rows produced.\n"
+
+    top_10 = rows[:10]
+    best = rows[0]
+    matching_rows = [row for row in rows if str(row.get("photonic_regime")) == target_regime] if target_regime != "any" else rows[:]
+    matching_top_10 = matching_rows[:10]
+
+    lines = [
+        "# Circuit Topology Search Report",
+        "",
+        f"- Num circuits: `{num_circuits}`",
+        f"- Seed: `{seed}`",
+        f"- SCE mode: `{sce_mode}`",
+        f"- Target regime: `{target_regime}`",
+        f"- Generator bias: `{generator_bias}`",
+        f"- CSV: `{output_csv.as_posix()}`",
+        "",
+        "## Target Summary",
+    ]
+    if target_regime == "any":
+        lines.append("- Target matching disabled (`any`).")
+    else:
+        lines.append(f"- Matches found: `{len(matching_rows)}`")
+
+    lines.extend(
+        [
+            "",
+        "## Best Topology Summary",
+        f"- circuit_id: `{best['circuit_id']}`",
+        f"- rank: `{best['rank']}`",
+        f"- photonic_regime/confidence: `{best['photonic_regime']}` / `{float(best['photonic_confidence']):.4f}`",
+        f"- sce_regime/confidence: `{best['sce_regime']}` / `{float(best['sce_confidence']):.4f}`",
+        f"- combined_confidence: `{float(best['combined_confidence']):.4f}`",
+        f"- component_count: `{best['component_count']}`",
+        f"- connection_count: `{best['connection_count']}`",
+        f"- edge_density: `{float(best['edge_density']):.4f}`",
+        "",
+        ]
+    )
+
+    if target_regime != "any" and matching_rows:
+        best_match = matching_rows[0]
+        lines.extend(
+            [
+                "## Best Matching Topology",
+                f"- circuit_id: `{best_match['circuit_id']}`",
+                f"- global_rank: `{best_match['rank']}`",
+                f"- photonic_regime/confidence: `{best_match['photonic_regime']}` / `{float(best_match['photonic_confidence']):.4f}`",
+                f"- sce_regime/confidence: `{best_match['sce_regime']}` / `{float(best_match['sce_confidence']):.4f}`",
+                f"- combined_confidence: `{float(best_match['combined_confidence']):.4f}`",
+                "",
+                "## Top 10 Matching Topologies",
+                "",
+                "| rank | global_rank | circuit_id | photonic_conf | sce_conf | combined | components | edges |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for local_rank, row in enumerate(matching_top_10, start=1):
+            lines.append(
+                f"| {local_rank} | {row['rank']} | {row['circuit_id']} | {float(row['photonic_confidence']):.4f} | "
+                f"{float(row['sce_confidence']):.4f} | {float(row['combined_confidence']):.4f} | "
+                f"{row['component_count']} | {row['connection_count']} |"
+            )
+    else:
+        if target_regime != "any":
+            lines.extend(
+                [
+                    "## Matching Results",
+                    f"No rows matched target regime `{target_regime}`. Showing top 10 overall.",
+                    "",
+                ]
+            )
+
+    lines.extend(
+        [
+            "## Top 10 Overall",
+        "",
+        "| rank | circuit_id | photonic_regime | photonic_conf | sce_regime | sce_conf | combined | components | edges |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for row in top_10:
+        lines.append(
+            f"| {row['rank']} | {row['circuit_id']} | {row['photonic_regime']} | {float(row['photonic_confidence']):.4f} | "
+            f"{row['sce_regime']} | {float(row['sce_confidence']):.4f} | {float(row['combined_confidence']):.4f} | "
+            f"{row['component_count']} | {row['connection_count']} |"
+        )
+    lines.extend(["", "## Visualization Files"])
+    if visualization_paths:
+        for path in visualization_paths:
+            lines.append(f"- `{path.as_posix()}`")
+    else:
+        lines.append("- none")
+    return "\n".join(lines) + "\n"
+
+
+def run_experiment(
+    num_circuits: int = 200,
+    seed: int = 6060,
+    output_csv: Path = Path("results/circuit_topology_search.csv"),
+    sce_mode: str = "system",
+    adapter_profile: str = "default",
+    target_regime: str = "any",
+    generator_bias: str = "random",
+    top_n_visualizations: int = 10,
+) -> list[dict[str, object]]:
+    rows = run_search(
+        num_circuits=num_circuits,
+        seed=seed,
+        sce_mode=sce_mode,
+        adapter_profile=adapter_profile,
+        target_regime=target_regime,
+        generator_bias=generator_bias,
+    )
+    visualization_dir = output_csv.with_name(f"{output_csv.stem}_top")
+    visualization_paths = save_top_ranked_visualizations(
+        rows=rows,
+        output_dir=visualization_dir,
+        top_n=max(0, top_n_visualizations),
+        layout_seed=seed,
+    )
+
+    csv_rows: list[dict[str, object]] = []
+    for row in rows:
+        csv_row = dict(row)
+        csv_row.pop("circuit_graph_json", None)
+        csv_rows.append(csv_row)
+    write_csv_rows(output_csv, csv_rows)
+
+    report_path = output_csv.with_name(f"{output_csv.stem}_report.md")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        _build_report(
+            csv_rows,
+            num_circuits=num_circuits,
+            seed=seed,
+            sce_mode=sce_mode,
+            output_csv=output_csv,
+            target_regime=target_regime,
+            generator_bias=generator_bias,
+            visualization_paths=visualization_paths,
+        ),
+        encoding="utf-8",
+    )
+    return csv_rows
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Randomized circuit topology search ranked by confidence.")
+    parser.add_argument("--num-circuits", type=int, default=200)
+    parser.add_argument("--seed", type=int, default=6060)
+    parser.add_argument("--output", dest="output_csv", type=Path, default=Path("results/circuit_topology_search.csv"))
+    parser.add_argument("--output-csv", dest="output_csv", type=Path, help="Alias for --output.")
+    parser.add_argument("--sce-mode", type=str, choices=["structural", "system"], default="system")
+    parser.add_argument("--target-regime", type=str, choices=sorted(VALID_TARGET_REGIMES), default="any")
+    parser.add_argument("--generator-bias", type=str, choices=sorted(VALID_GENERATOR_BIASES), default="random")
+    parser.add_argument("--adapter-profile", type=str, choices=["default", "reference"], default="default")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    run_experiment(
+        num_circuits=args.num_circuits,
+        seed=args.seed,
+        output_csv=args.output_csv,
+        sce_mode=args.sce_mode,
+        adapter_profile=args.adapter_profile,
+        target_regime=args.target_regime,
+        generator_bias=args.generator_bias,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

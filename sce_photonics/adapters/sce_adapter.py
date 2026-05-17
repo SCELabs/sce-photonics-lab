@@ -109,9 +109,65 @@ def _coerce_graph_features(graph: Any) -> dict[str, Any]:
     }
 
 
+def _coerce_circuit_graph_features(circuit_graph: Any) -> dict[str, Any]:
+    from sce_photonics.circuits.simulation import circuit_metrics_to_feature_map, compute_circuit_metrics
+
+    metrics = compute_circuit_metrics(circuit_graph)
+    feature_map = circuit_metrics_to_feature_map(metrics)
+    feature_map["component_ids"] = ",".join(sorted([component.component_id for component in circuit_graph.components()]))
+    return feature_map
+
+
+def _build_circuit_predictor_payload(
+    feature_map: Mapping[str, Any],
+    selected_mode: str,
+    selected_profile: str,
+) -> dict[str, Any]:
+    component_count = max(2, int(_safe_float(feature_map.get("component_count", feature_map.get("source_count", 2)), 2.0)))
+    edge_density = _clamp01(_safe_float(feature_map.get("edge_density"), 0.0))
+    average_loss = max(0.0, _safe_float(feature_map.get("average_loss"), 0.0))
+    average_coupling = _clamp01(_safe_float(feature_map.get("average_coupling"), 1.0))
+    phase_variance = max(0.0, _safe_float(feature_map.get("phase_variance"), 0.0))
+    resonator_count = max(0, int(_safe_float(feature_map.get("resonator_count"), 0.0)))
+
+    phase_variance_norm = _clamp01(phase_variance / (phase_variance + 1.0))
+    loss_pressure = _clamp01(average_loss / (average_loss + 1.0))
+    low_coupling = _clamp01(1.0 - average_coupling)
+    edge_balance = _clamp01(1.0 - abs(edge_density - 0.5) / 0.5)
+    resonator_ratio = _clamp01(resonator_count / float(component_count))
+    resonator_coherence = _clamp01(resonator_ratio * average_coupling * (1.0 - 0.5 * phase_variance_norm))
+    coupling_concentration = _clamp01(0.6 * average_coupling + 0.4 * edge_balance)
+
+    if phase_variance_norm <= 0.22 and loss_pressure <= 0.22 and edge_balance >= 0.55:
+        geometry = "symmetric"
+    elif phase_variance_norm >= 0.60 or loss_pressure >= 0.45:
+        geometry = "asymmetric"
+    else:
+        geometry = "mixed"
+
+    mutation = _clamp01(0.55 * phase_variance_norm + 0.45 * loss_pressure)
+    expansion = _clamp01(0.55 * phase_variance_norm + 0.45 * low_coupling)
+    collapse = _clamp01(0.65 * coupling_concentration + 0.35 * resonator_coherence)
+    noise = _clamp01(0.50 * loss_pressure + 0.50 * phase_variance_norm)
+
+    return {
+        "faces": component_count,
+        "geometry": geometry,
+        "mutation": mutation,
+        "expansion": expansion,
+        "collapse": collapse,
+        "noise": noise,
+        "target": feature_map.get("target"),
+        "selected_mode": selected_mode,
+        "selected_profile": selected_profile,
+    }
+
+
 def _coerce_features(features: Any) -> dict[str, Any]:
     if isinstance(features, Mapping):
         feature_map = dict(features)
+    elif hasattr(features, "components") and hasattr(features, "connections") and hasattr(features, "to_networkx"):
+        feature_map = _coerce_circuit_graph_features(features)
     elif hasattr(features, "nodes") and hasattr(features, "edges"):
         feature_map = _coerce_graph_features(features)
     else:
@@ -224,6 +280,14 @@ def build_predictor_input_features(
     feature_map = _coerce_features(features)
     selected_mode = _select_mode(mode if mode is not None else feature_map.get("sce_mode"))
     selected_profile = _select_profile(profile if profile is not None else feature_map.get("adapter_profile"))
+
+    if str(feature_map.get("feature_origin", "")) == "circuit_graph":
+        payload = _build_circuit_predictor_payload(feature_map, selected_mode=selected_mode, selected_profile=selected_profile)
+        if payload["selected_profile"] == "reference":
+            payload = _apply_reference_profile(payload, feature_map)
+            payload["selected_mode"] = _select_mode(mode if mode is not None else feature_map.get("sce_mode"))
+            payload["selected_profile"] = "reference"
+        return payload
 
     # Optional bypass for explicit SCE-native calibration inputs.
     if bool(feature_map.get("direct_sce_input", False)):
