@@ -14,6 +14,7 @@ from sce_photonics.adapters.sce_adapter import analyze_features
 from sce_photonics.circuits.components import Coupler, Detector, PhaseShifter, Resonator, Splitter, Waveguide
 from sce_photonics.circuits.graph import PhotonicCircuitGraph
 from sce_photonics.circuits.simulation import circuit_metrics_to_feature_map, compute_circuit_metrics
+from sce_photonics.validation.validator import compare_predictions
 
 VALID_TARGET_REGIMES = {"any", "unity_like", "boundary_like", "fragmentation_like"}
 VALID_GENERATOR_BIASES = {"random", "coherent", "boundary", "fragmented", "motif_guided"}
@@ -515,6 +516,8 @@ def _build_report(
     motif_summary: dict[str, object],
     motif_summary_path: Path,
     gds_export_summary: dict[str, object],
+    validation_summary: dict[str, object],
+    validation_summary_path: Path,
 ) -> str:
     if not rows:
         return "# Circuit Topology Search Report\n\nNo rows produced.\n"
@@ -656,6 +659,19 @@ def _build_report(
     lines.append(f"- gdsfactory available: `{bool(gds_export_summary.get('available', False))}`")
     lines.append(f"- output path: `{gds_export_summary.get('output_path')}`")
     lines.append(f"- export status: `{gds_export_summary.get('status', 'not_attempted')}`")
+
+    lines.extend(["", "## Validation Summary"])
+    lines.append(f"- validation JSON: `{validation_summary_path.as_posix()}`")
+    lines.append(
+        f"- photonic_regime/confidence: `{validation_summary.get('photonic_regime', 'unknown')}` / `{float(validation_summary.get('photonic_confidence', 0.0)):.4f}`"
+    )
+    lines.append(
+        f"- sce_regime/confidence: `{validation_summary.get('sce_regime', 'unknown')}` / `{float(validation_summary.get('sce_confidence', 0.0)):.4f}`"
+    )
+    lines.append(f"- simulation_regime: `{validation_summary.get('simulation_regime')}`")
+    lines.append(f"- confidence_gap: `{float(validation_summary.get('confidence_gap', 0.0)):.4f}`")
+    lines.append(f"- validation_score: `{float(validation_summary.get('validation_score', 0.0)):.4f}`")
+    lines.append(f"- notes: {validation_summary.get('notes', '')}")
     return "\n".join(lines) + "\n"
 
 
@@ -717,6 +733,37 @@ def run_experiment(
         except Exception as exc:
             gds_export_summary["status"] = f"error:{exc}"
 
+    validation_summary_path = output_csv.with_name(f"{output_csv.stem}_validation.json")
+    validation_summary_path.parent.mkdir(parents=True, exist_ok=True)
+    if rows:
+        best = rows[0]
+        photonic_result = {
+            "photonic_regime": str(best.get("photonic_regime", "unknown")),
+            "photonic_confidence": float(best.get("photonic_confidence", 0.0)),
+        }
+        sce_result = {
+            "sce_regime": str(best.get("sce_regime", "unknown")),
+            "sce_confidence": float(best.get("sce_confidence", 0.0)),
+            "sce_behavior": str(best.get("sce_behavior", "unknown")),
+        }
+        simulation_result = {
+            "simulation_regime": str(best.get("photonic_regime", "unknown")),
+            "simulation_confidence": float(best.get("photonic_confidence", 0.0)),
+            "backend": "placeholder_simulation",
+        }
+        validation_summary = compare_predictions(
+            photonic_result=photonic_result,
+            sce_result=sce_result,
+            simulation_result=simulation_result,
+        )
+    else:
+        validation_summary = compare_predictions(
+            photonic_result={"photonic_regime": "unknown", "photonic_confidence": 0.0},
+            sce_result={"sce_regime": "unknown", "sce_confidence": 0.0},
+            simulation_result=None,
+        )
+    validation_summary_path.write_text(json.dumps(validation_summary, indent=2), encoding="utf-8")
+
     csv_rows: list[dict[str, object]] = []
     for row in rows:
         csv_row = dict(row)
@@ -740,6 +787,8 @@ def run_experiment(
             motif_summary=motif_summary,
             motif_summary_path=motif_summary_path,
             gds_export_summary=gds_export_summary,
+            validation_summary=validation_summary,
+            validation_summary_path=validation_summary_path,
         ),
         encoding="utf-8",
     )
