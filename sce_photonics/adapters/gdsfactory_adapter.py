@@ -15,7 +15,8 @@ def _load_gdsfactory() -> Any | None:
 
 
 def is_available() -> bool:
-    return _load_gdsfactory() is not None
+    gf = _load_gdsfactory()
+    return bool(gf is not None and hasattr(gf, "Component") and hasattr(gf, "components"))
 
 
 def export_graph(graph: PhotonicCircuitGraph, output_gds: str | Path | None = None) -> Any:
@@ -28,6 +29,15 @@ def export_graph(graph: PhotonicCircuitGraph, output_gds: str | Path | None = No
             "component_count": len(graph.components()),
             "connection_count": len(graph.connections()),
         }
+
+    try:
+        generic_tech = importlib.import_module("gdsfactory.generic_tech")
+        get_generic_pdk = getattr(generic_tech, "get_generic_pdk", None)
+        if callable(get_generic_pdk):
+            get_generic_pdk().activate()
+    except Exception:
+        # Keep export path resilient even if generic_tech import differs across versions.
+        pass
 
     component = gf.Component(name="photonic_graph_export")
     sorted_components = sorted(graph.components(), key=lambda item: item.component_id)

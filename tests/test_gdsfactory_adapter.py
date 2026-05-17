@@ -49,3 +49,65 @@ def test_demo_runs_when_gdsfactory_absent(monkeypatch) -> None:
 
     rc = demo_module.main(["--output", str(output_gds)])
     assert rc == 0
+
+
+def test_export_graph_activates_generic_pdk_when_gdsfactory_available(monkeypatch) -> None:
+    activation = {"called": False}
+
+    class _FakePDK:
+        def activate(self) -> None:
+            activation["called"] = True
+
+    class _FakeRef:
+        def move(self, position) -> None:
+            _ = position
+
+    class _FakeComponent:
+        def __init__(self, name: str = "fake") -> None:
+            self.name = name
+            self.labels: list[tuple[str, tuple[float, float], tuple[int, int]]] = []
+            self.polygons: list[tuple[list[tuple[float, float]], tuple[int, int]]] = []
+            self.refs: list[object] = []
+
+        def __lshift__(self, item):
+            self.refs.append(item)
+            return _FakeRef()
+
+        def add_label(self, text, position, layer) -> None:
+            self.labels.append((str(text), tuple(position), tuple(layer)))
+
+        def add_polygon(self, points, layer) -> None:
+            self.polygons.append((list(points), tuple(layer)))
+
+        def write_gds(self, path: str) -> None:
+            Path(path).write_text("fake_gds", encoding="utf-8")
+
+    class _FakeGf:
+        Component = _FakeComponent
+
+        class components:
+            @staticmethod
+            def rectangle(size=(1.0, 1.0), layer=(1, 0)):
+                return {"size": size, "layer": layer}
+
+    class _FakeGenericTech:
+        @staticmethod
+        def get_generic_pdk():
+            return _FakePDK()
+
+    monkeypatch.setattr(gdsfactory_adapter, "_load_gdsfactory", lambda: _FakeGf())
+
+    original_import_module = gdsfactory_adapter.importlib.import_module
+
+    def _fake_import_module(name: str):
+        if name == "gdsfactory.generic_tech":
+            return _FakeGenericTech()
+        return original_import_module(name)
+
+    monkeypatch.setattr(gdsfactory_adapter.importlib, "import_module", _fake_import_module)
+
+    output_gds = _workspace_test_dir() / "mock_export.gds"
+    exported = gdsfactory_adapter.export_graph(_build_graph(), output_gds=output_gds)
+    assert isinstance(exported, _FakeComponent)
+    assert activation["called"] is True
+    assert output_gds.exists()
