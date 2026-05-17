@@ -18,6 +18,12 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
+Optional (GDS export adapter):
+
+```powershell
+python -m pip install gdsfactory
+```
+
 ## Run Tests
 
 ```powershell
