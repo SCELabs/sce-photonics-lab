@@ -1,147 +1,118 @@
 # SCE Photonics Lab
 
-Application and research-layer sandbox for optical coherence experiments built around lightweight local simulation utilities.  
-This repo stays domain-focused and standalone without depending on private `sce-engine` internals for Phase 1.
+SCE Photonics Lab is a research and engineering platform for testing whether structural coherence laws discovered by SCE transfer to photonic systems.
 
-## Project Purpose
+## Core Hypothesis
 
-- Build deterministic optical field experiments for coherence analysis.
-- Provide simple, readable Phase 1 simulation APIs (`WaveSource`, `FieldSimulator2D`, fallback metrics, plotting helpers).
-- Generate reproducible CSV outputs for rapid iteration before external solver integration.
+Structural coherence laws are substrate independent.
 
-## Local Setup
+## What the Platform Does
+
+- Simulates 2D coherent optical fields from controllable source ensembles.
+- Computes photonics-native coherence metrics for interference structure and disorder.
+- Integrates with real `sce-engine` predictions through a stable adapter layer.
+- Applies a photonic regime policy that complements raw SCE outputs.
+- Runs reproducible experiment suites: phase sweeps, ensembles, probes, phase maps, and optimization demos.
+- Represents photonic circuits as graphs and computes circuit-structural metrics.
+- Performs target-aware topology search with motif analysis and motif-guided generation.
+- Exports best circuit candidates to GDS using `gdsfactory` when available.
+- Provides a MEEP simulation scaffold for future physics-based validation.
+- Scores agreement between photonic interpretation, SCE prediction, and simulation via a validation layer.
+- Executes an end-to-end discovery showcase from search to report artifacts.
+
+## Architecture
+
+```text
+Photonic Sources / Circuit Graphs
+                |
+                v
+      Field + Circuit Simulation
+                |
+                v
+     Photonics-Native Metric Layer
+                |
+                v
+   SCE Adapter (PredictorInput Mapping)
+                |
+                v
+      SCE Prediction + Policy Layer
+                |
+                v
+ Validation Scoring + Topology Ranking
+                |
+                v
+ Reports / CSV / PNG / GDS / JSON
+```
+
+## Key Results So Far
+
+- Best motif-guided boundary topology currently reaches:
+  - photonic confidence approximately `0.91`
+  - validation score approximately `0.96`
+- Successful GDS export of best-ranked topologies when `gdsfactory` is available.
+- End-to-end showcase pipeline runs from topology search through validation and report generation.
+
+## Installation
+
+Python `3.12` is recommended.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -e .
 ```
 
-Optional (GDS export adapter):
+Install private `sce-engine` (editable):
 
 ```powershell
-python -m pip install gdsfactory
+pip install -e <path-to-sce-engine>
 ```
 
-Optional (MEEP scaffold adapter):
+Install `sce-photonics-lab` (editable):
 
 ```powershell
-python -m pip install meep
+pip install -e .
 ```
 
-## Run Tests
+Optional dependencies:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+pip install gdsfactory
+pip install meep
 ```
 
-## Run Phase 1 Experiments
+## Quick Start
 
-Two-source phase sweep (writes CSV to `results/two_source_phase_sweep.csv`):
+Run tests:
 
 ```powershell
-.\.venv\Scripts\python.exe experiments\two_source_phase_sweep.py
+python -m pytest -q
 ```
 
-Two-source phase sweep with saved plots:
+Run end-to-end showcase:
 
 ```powershell
-.\.venv\Scripts\python.exe experiments\two_source_phase_sweep.py --save-plots
+python -m experiments.end_to_end_discovery_demo
 ```
 
-Random source ensemble sweep (writes CSV to `results/random_source_ensemble.csv`):
+## Example Outputs
 
-```powershell
-.\.venv\Scripts\python.exe experiments\random_source_ensemble.py
-```
+Typical artifacts written under `results/`:
 
-Two-source phase sweep with SCE adapter enabled:
+- Markdown reports (`*_report.md`, `end_to_end_discovery_report.md`)
+- CSV experiment outputs (`*.csv`)
+- PNG topology visualizations (`*_top/rank_*.png`)
+- GDS layout exports (`*_best.gds`)
+- Validation JSON summaries (`*_validation.json`)
+- Motif summary JSON (`*_motif_summary.json`)
 
-```powershell
-.\.venv\Scripts\python.exe -m experiments.two_source_phase_sweep --use-sce --output-csv results/two_source_phase_sweep_sce_v2.csv
-```
+## Research Roadmap
 
-## Photonics-Native Metrics
+- Couple circuit candidates to full-wave simulation for physics-grounded score calibration.
+- Improve photonic-to-SCE translation with learned calibration profiles.
+- Add closed-loop, simulation-in-the-loop circuit optimization.
+- Expand motif priors into reusable topology templates for targeted regime synthesis.
 
-To bridge optical fields into SCE-friendly features, the field metrics now include:
-- `fringe_visibility`: global interference modulation strength
-- `intensity_contrast`: relative spread of intensity values
-- `peak_concentration`: dominance of highest-intensity regions
-- `spectral_concentration`: concentration of energy in spatial-frequency space
-- `spatial_autocorrelation`: central autocorrelation peak relative to off-center structure
+## Why This Matters
 
-These complement entropy/coherence so the adapter can encode stronger optical-structure cues before mapping to SCE predictor inputs.
-
-## Regime Outputs
-
-- `sce_regime`: raw regime returned by `sce-engine` (`run_predict` path).
-- `photonic_regime`: photonics-domain interpretation policy layered on top of raw SCE output to surface unity-like/boundary-like/fragmentation-like optical states.
-
-## Current Status
-
-Phase 1 MVP is complete:
-- Wave source representation and validation
-- Deterministic 2D complex field simulation
-- Intensity and phase extraction
-- Fallback local coherence metrics
-- Basic visualization helpers
-- Reproducible Phase 1B experiment harness for coherence sweeps
-- Phase 1C SCE adapter integration with expanded photonics-native metric bridge
-
-## Phase 2 Circuit Graphs
-
-Phase 2 starts with a lightweight photonic circuit graph layer:
-- Typed circuit components (`Waveguide`, `Splitter`, `Coupler`, `Resonator`, `PhaseShifter`, `Detector`)
-- Directed component connections with validated `loss`, `phase_shift`, and `coupling`
-- Deterministic structural metrics:
-  - `component_count`, `connection_count`, `edge_density`
-  - `average_loss`, `average_phase_shift`, `average_coupling`, `phase_variance`
-  - `detector_count`, `resonator_count`, `phase_shifter_count`
-- Circuit feature mapping into SCE input space for early structural regime analysis
-
-Run the Phase 2 graph demo:
-
-```powershell
-.\.venv\Scripts\python.exe -m experiments.circuit_graph_demo --output results/circuit_graph_demo.csv
-```
-
-Run with SCE adapter:
-
-```powershell
-.\.venv\Scripts\python.exe -m experiments.circuit_graph_demo --use-sce --sce-mode system --output results/circuit_graph_demo.csv
-```
-
-## MEEP Adapter Scaffold
-
-An initial MEEP adapter scaffold is available for future physics-based validation:
-- `sce_photonics.adapters.meep_adapter.is_available()`
-- `sce_photonics.adapters.meep_adapter.simulate_graph(...)`
-
-Current behavior is intentionally lightweight:
-- If MEEP is unavailable, a deterministic placeholder result is returned.
-- If MEEP is available, the adapter returns scaffold metadata only.
-- Full FDTD/physics simulation wiring is not implemented yet in this phase.
-
-Run the scaffold demo:
-
-```powershell
-python -m experiments.meep_simulation_demo
-```
-
-## Validation Layer
-
-The simulator-agnostic validation layer compares domain interpretation against SCE output and optional physics-simulation outputs:
-- `sce_photonics.validation.validator.compare_predictions(...)`
-
-It reports:
-- regime agreement (`photonic` vs `SCE`, and `SCE` vs `simulation` when available)
-- confidence gap
-- bounded validation score in `[0, 1]`
-- concise validation notes
-
-Run the validation demo:
-
-```powershell
-python -m experiments.validation_demo
-```
+If coherence laws are truly substrate independent, a structural predictor trained outside photonics can still guide photonic design search efficiently. This platform operationalizes that idea: it links optical behavior, structural inference, and engineering artifacts into one reproducible workflow for rapid hypothesis testing and device discovery.
