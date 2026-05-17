@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 import uuid
 
@@ -43,6 +44,8 @@ def test_circuit_topology_search_writes_csv_and_report() -> None:
     assert output_csv.exists()
     report_path = workdir / "topology_search_report.md"
     assert report_path.exists()
+    motif_summary_path = workdir / "topology_search_motif_summary.json"
+    assert motif_summary_path.exists()
     visualization_dir = workdir / "topology_search_top"
     assert visualization_dir.exists()
     pngs = sorted(visualization_dir.glob("*.png"))
@@ -75,7 +78,13 @@ def test_circuit_topology_search_writes_csv_and_report() -> None:
     assert "## Target Summary" in report_text
     assert "## Top 10 Overall" in report_text
     assert "## Visualization Files" in report_text
+    assert "## Topology Motif Analysis" in report_text
     assert ("## Best Matching Topology" in report_text) or ("No rows matched target regime" in report_text)
+
+    motif_summary = json.loads(motif_summary_path.read_text(encoding="utf-8"))
+    assert "motif_counts" in motif_summary
+    assert isinstance(motif_summary["motif_counts"], dict)
+    assert sum(int(value) for value in motif_summary["motif_counts"].values()) >= 1
 
 
 def test_coherent_bias_produces_non_fragmentation_candidates() -> None:

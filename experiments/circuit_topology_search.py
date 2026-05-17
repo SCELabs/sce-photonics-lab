@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Sequence
 
@@ -223,6 +224,98 @@ def save_top_ranked_visualizations(
     return saved_paths
 
 
+def classify_graph_motif(circuit: PhotonicCircuitGraph) -> str:
+    import networkx as nx
+
+    directed = circuit.to_networkx()
+    graph = nx.Graph(directed)
+    node_count = graph.number_of_nodes()
+    edge_count = graph.number_of_edges()
+    if node_count <= 1:
+        return "sparse_random"
+
+    degrees = dict(graph.degree())
+    degree_values = list(degrees.values())
+    max_degree = max(degree_values)
+    edge_density = (2.0 * edge_count) / float(node_count * (node_count - 1))
+    connected = nx.is_connected(graph) if graph.number_of_nodes() > 0 else False
+    clustering = nx.average_clustering(graph) if graph.number_of_nodes() > 1 else 0.0
+
+    if connected and edge_count >= node_count and sum(1 for value in degree_values if value == 2) >= max(3, node_count - 1):
+        return "ring_like"
+
+    endpoint_count = sum(1 for value in degree_values if value == 1)
+    middle_count = sum(1 for value in degree_values if value == 2)
+    if connected and edge_count <= node_count - 1 and endpoint_count >= 2 and middle_count >= max(1, node_count - 3):
+        return "chain_like"
+
+    if max_degree >= max(3, int(0.5 * node_count)):
+        return "hub_like"
+
+    if edge_density >= 0.25 and clustering >= 0.20:
+        return "mesh_like"
+
+    if edge_density < 0.25:
+        return "sparse_random"
+    return "dense_random"
+
+
+def compute_topology_motif_summary(rows_with_graph: list[dict[str, object]], motif_top_n: int) -> dict[str, object]:
+    top_rows = rows_with_graph[: max(0, motif_top_n)]
+    if not top_rows:
+        return {
+            "motif_top_n": motif_top_n,
+            "actual_top_n": 0,
+            "averages": {},
+            "component_type_frequencies": {},
+            "motif_counts": {},
+            "interpretation_summary": [],
+        }
+
+    numeric_fields = (
+        "component_count",
+        "connection_count",
+        "edge_density",
+        "detector_count",
+        "resonator_count",
+        "phase_shifter_count",
+        "average_loss",
+        "average_coupling",
+        "average_phase_shift",
+        "phase_variance",
+        "photonic_confidence",
+        "combined_confidence",
+    )
+    averages: dict[str, float] = {}
+    for field in numeric_fields:
+        averages[field] = float(np.mean([float(row[field]) for row in top_rows]))
+
+    component_counter: Counter[str] = Counter()
+    motif_counter: Counter[str] = Counter()
+    for row in top_rows:
+        circuit_payload = json.loads(str(row["circuit_graph_json"]))
+        for component_payload in circuit_payload.get("components", []):
+            component_counter[str(component_payload.get("component_type", "unknown"))] += 1
+        motif = classify_graph_motif(_deserialize_circuit_graph(circuit_payload))
+        motif_counter[motif] += 1
+
+    dominant_motifs = [name for name, _ in motif_counter.most_common(2)]
+    interpretation_summary = [
+        f"Top-ranked circuits average {averages['component_count']:.1f} components and {averages['connection_count']:.1f} connections (edge density {averages['edge_density']:.2f}).",
+        f"Dominant motifs are {', '.join(dominant_motifs) if dominant_motifs else 'none'} across the top {len(top_rows)} designs.",
+        f"Higher confidence candidates cluster around coupling {averages['average_coupling']:.2f} with phase variance {averages['phase_variance']:.2f}.",
+    ]
+
+    return {
+        "motif_top_n": motif_top_n,
+        "actual_top_n": len(top_rows),
+        "averages": averages,
+        "component_type_frequencies": dict(component_counter),
+        "motif_counts": dict(motif_counter),
+        "interpretation_summary": interpretation_summary,
+    }
+
+
 def run_search(
     num_circuits: int = 200,
     seed: int = 6060,
@@ -324,6 +417,8 @@ def _build_report(
     target_regime: str,
     generator_bias: str,
     visualization_paths: Sequence[Path],
+    motif_summary: dict[str, object],
+    motif_summary_path: Path,
 ) -> str:
     if not rows:
         return "# Circuit Topology Search Report\n\nNo rows produced.\n"
@@ -419,6 +514,45 @@ def _build_report(
             lines.append(f"- `{path.as_posix()}`")
     else:
         lines.append("- none")
+
+    lines.extend(["", "## Topology Motif Analysis"])
+    lines.append(f"- Motif summary JSON: `{motif_summary_path.as_posix()}`")
+    averages = dict(motif_summary.get("averages", {}))
+    if averages:
+        lines.append(f"- average component_count: `{float(averages.get('component_count', 0.0)):.3f}`")
+        lines.append(f"- average connection_count: `{float(averages.get('connection_count', 0.0)):.3f}`")
+        lines.append(f"- average edge_density: `{float(averages.get('edge_density', 0.0)):.3f}`")
+        lines.append(f"- average detector_count: `{float(averages.get('detector_count', 0.0)):.3f}`")
+        lines.append(f"- average resonator_count: `{float(averages.get('resonator_count', 0.0)):.3f}`")
+        lines.append(f"- average phase_shifter_count: `{float(averages.get('phase_shifter_count', 0.0)):.3f}`")
+        lines.append(f"- average_loss: `{float(averages.get('average_loss', 0.0)):.4f}`")
+        lines.append(f"- average_coupling: `{float(averages.get('average_coupling', 0.0)):.4f}`")
+        lines.append(f"- average_phase_shift: `{float(averages.get('average_phase_shift', 0.0)):.4f}`")
+        lines.append(f"- phase_variance: `{float(averages.get('phase_variance', 0.0)):.4f}`")
+
+    lines.extend(["", "### Component Frequencies"])
+    component_frequencies = dict(motif_summary.get("component_type_frequencies", {}))
+    if component_frequencies:
+        for key, value in sorted(component_frequencies.items()):
+            lines.append(f"- `{key}`: {value}")
+    else:
+        lines.append("- none")
+
+    lines.extend(["", "### Motif Counts"])
+    motif_counts = dict(motif_summary.get("motif_counts", {}))
+    if motif_counts:
+        for key, value in sorted(motif_counts.items()):
+            lines.append(f"- `{key}`: {value}")
+    else:
+        lines.append("- none")
+
+    lines.extend(["", "### Interpretation Summary"])
+    interpretations = list(motif_summary.get("interpretation_summary", []))
+    if interpretations:
+        for line in interpretations:
+            lines.append(f"- {line}")
+    else:
+        lines.append("- none")
     return "\n".join(lines) + "\n"
 
 
@@ -431,6 +565,7 @@ def run_experiment(
     target_regime: str = "any",
     generator_bias: str = "random",
     top_n_visualizations: int = 10,
+    motif_top_n: int = 10,
 ) -> list[dict[str, object]]:
     rows = run_search(
         num_circuits=num_circuits,
@@ -447,6 +582,10 @@ def run_experiment(
         top_n=max(0, top_n_visualizations),
         layout_seed=seed,
     )
+    motif_summary = compute_topology_motif_summary(rows, motif_top_n=motif_top_n)
+    motif_summary_path = output_csv.with_name(f"{output_csv.stem}_motif_summary.json")
+    motif_summary_path.parent.mkdir(parents=True, exist_ok=True)
+    motif_summary_path.write_text(json.dumps(motif_summary, indent=2), encoding="utf-8")
 
     csv_rows: list[dict[str, object]] = []
     for row in rows:
@@ -467,6 +606,8 @@ def run_experiment(
             target_regime=target_regime,
             generator_bias=generator_bias,
             visualization_paths=visualization_paths,
+            motif_summary=motif_summary,
+            motif_summary_path=motif_summary_path,
         ),
         encoding="utf-8",
     )
@@ -482,6 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sce-mode", type=str, choices=["structural", "system"], default="system")
     parser.add_argument("--target-regime", type=str, choices=sorted(VALID_TARGET_REGIMES), default="any")
     parser.add_argument("--generator-bias", type=str, choices=sorted(VALID_GENERATOR_BIASES), default="random")
+    parser.add_argument("--motif-top-n", type=int, default=10)
     parser.add_argument("--adapter-profile", type=str, choices=["default", "reference"], default="default")
     return parser
 
@@ -497,6 +639,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         adapter_profile=args.adapter_profile,
         target_regime=args.target_regime,
         generator_bias=args.generator_bias,
+        motif_top_n=args.motif_top_n,
     )
     return 0
 
