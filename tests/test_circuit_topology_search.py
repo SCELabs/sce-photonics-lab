@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import uuid
 
-from experiments.circuit_topology_search import run_experiment, run_search
+import numpy as np
+
+from experiments.circuit_topology_search import VALID_MOTIF_TYPES, generate_random_circuit, run_experiment, run_search
 
 
 def _workspace_test_dir() -> Path:
@@ -97,3 +99,39 @@ def test_coherent_bias_produces_non_fragmentation_candidates() -> None:
     )
     assert len(rows) == 24
     assert any(str(row["photonic_regime"]) != "fragmentation_like" for row in rows)
+
+
+def test_motif_guided_generation_accepts_all_motif_types() -> None:
+    for motif_type in sorted(VALID_MOTIF_TYPES):
+        rng = np.random.default_rng(2025)
+        circuit = generate_random_circuit(
+            rng=rng,
+            circuit_id=f"motif_{motif_type}",
+            generator_bias="motif_guided",
+            target_regime="boundary_like",
+            motif_type=motif_type,
+        )
+        assert len(circuit.components()) >= 2
+        assert len(circuit.connections()) >= 1
+        graph = circuit.to_networkx()
+        assert graph.number_of_nodes() == len(circuit.components())
+
+
+def test_motif_guided_search_is_deterministic_for_fixed_seed() -> None:
+    rows_a = run_search(
+        num_circuits=20,
+        seed=5151,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="motif_guided",
+        motif_type="hub_like",
+    )
+    rows_b = run_search(
+        num_circuits=20,
+        seed=5151,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="motif_guided",
+        motif_type="hub_like",
+    )
+    assert rows_a == rows_b

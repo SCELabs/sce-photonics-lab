@@ -15,7 +15,8 @@ from sce_photonics.circuits.graph import PhotonicCircuitGraph
 from sce_photonics.circuits.simulation import circuit_metrics_to_feature_map, compute_circuit_metrics
 
 VALID_TARGET_REGIMES = {"any", "unity_like", "boundary_like", "fragmentation_like"}
-VALID_GENERATOR_BIASES = {"random", "coherent", "boundary", "fragmented"}
+VALID_GENERATOR_BIASES = {"random", "coherent", "boundary", "fragmented", "motif_guided"}
+VALID_MOTIF_TYPES = {"hub_like", "mesh_like", "ring_like", "chain_like", "sparse_random", "dense_random"}
 
 
 def _component_builder(component_type: str):
@@ -30,7 +31,18 @@ def _component_builder(component_type: str):
     return mapping[component_type]
 
 
-def _edge_params(rng: np.random.Generator, generator_bias: str) -> tuple[float, float, float]:
+def _edge_params(
+    rng: np.random.Generator,
+    generator_bias: str,
+    target_regime: str = "any",
+) -> tuple[float, float, float]:
+    if generator_bias == "motif_guided" and target_regime == "boundary_like":
+        # Boundary-oriented prior from motif analysis: moderate loss, coupling around 0.75, phase variance near ~0.2.
+        loss = float(np.clip(rng.normal(0.16, 0.05), 0.04, 0.35))
+        phase_shift = float(np.clip(rng.normal(0.0, 0.45), -1.2, 1.2))
+        coupling = float(np.clip(rng.normal(0.75, 0.08), 0.45, 0.95))
+        return loss, phase_shift, coupling
+
     if generator_bias == "coherent":
         return (
             float(rng.uniform(0.0, 0.08)),
@@ -56,19 +68,56 @@ def _edge_params(rng: np.random.Generator, generator_bias: str) -> tuple[float, 
     )
 
 
-def generate_random_circuit(rng: np.random.Generator, circuit_id: str, generator_bias: str = "random") -> PhotonicCircuitGraph:
+def _component_count_for_bias(rng: np.random.Generator, generator_bias: str, target_regime: str) -> int:
+    if generator_bias == "motif_guided":
+        if target_regime == "boundary_like":
+            return int(rng.integers(9, 13))
+        if target_regime == "fragmentation_like":
+            return int(rng.integers(11, 17))
+        if target_regime == "unity_like":
+            return int(rng.integers(5, 10))
+        return int(rng.integers(8, 14))
     if generator_bias not in VALID_GENERATOR_BIASES:
         raise ValueError(f"Unsupported generator_bias: {generator_bias}")
-    graph = PhotonicCircuitGraph()
-
     if generator_bias == "coherent":
-        component_count = int(rng.integers(5, 12))
-    elif generator_bias == "boundary":
-        component_count = int(rng.integers(7, 15))
-    elif generator_bias == "fragmented":
-        component_count = int(rng.integers(10, 18))
-    else:
-        component_count = int(rng.integers(5, 17))
+        return int(rng.integers(5, 12))
+    if generator_bias == "boundary":
+        return int(rng.integers(7, 15))
+    if generator_bias == "fragmented":
+        return int(rng.integers(10, 18))
+    return int(rng.integers(5, 17))
+
+
+def _motif_edge_targets(node_count: int, motif_type: str) -> tuple[int, int]:
+    max_edges = node_count * (node_count - 1)
+    if motif_type == "chain_like":
+        return max(1, node_count - 1), min(max_edges, node_count + 1)
+    if motif_type == "ring_like":
+        return node_count, min(max_edges, node_count + max(2, node_count // 3))
+    if motif_type == "hub_like":
+        return max(node_count + 1, int(node_count * 1.8)), min(max_edges, int(node_count * 2.6))
+    if motif_type == "mesh_like":
+        return max(node_count + 2, int(node_count * 1.9)), min(max_edges, int(node_count * 2.8))
+    if motif_type == "sparse_random":
+        return max(node_count - 1, int(node_count * 1.1)), min(max_edges, int(node_count * 1.6))
+    if motif_type == "dense_random":
+        return max(node_count * 2, int(node_count * 2.6)), min(max_edges, int(node_count * 3.8))
+    return node_count, min(max_edges, node_count * 3)
+
+
+def generate_random_circuit(
+    rng: np.random.Generator,
+    circuit_id: str,
+    generator_bias: str = "random",
+    target_regime: str = "any",
+    motif_type: str = "hub_like",
+) -> PhotonicCircuitGraph:
+    if generator_bias not in VALID_GENERATOR_BIASES:
+        raise ValueError(f"Unsupported generator_bias: {generator_bias}")
+    if motif_type not in VALID_MOTIF_TYPES:
+        raise ValueError(f"Unsupported motif_type: {motif_type}")
+    graph = PhotonicCircuitGraph()
+    component_count = _component_count_for_bias(rng, generator_bias=generator_bias, target_regime=target_regime)
 
     # Ensure at least one detector for measurable output nodes.
     if generator_bias == "coherent":
@@ -96,7 +145,7 @@ def generate_random_circuit(rng: np.random.Generator, circuit_id: str, generator
         edge_key = (source_id, target_id)
         if source_id == target_id or edge_key in used_edges:
             return
-        loss, phase_shift, coupling = _edge_params(rng, generator_bias=generator_bias)
+        loss, phase_shift, coupling = _edge_params(rng, generator_bias=generator_bias, target_regime=target_regime)
         used_edges.add(edge_key)
         graph.connect(
             source_id,
@@ -106,16 +155,50 @@ def generate_random_circuit(rng: np.random.Generator, circuit_id: str, generator
             coupling=coupling,
         )
 
-    # Build a backbone so every circuit has a coherent base path.
-    for idx in range(len(component_ids) - 1):
-        add_edge(component_ids[idx], component_ids[idx + 1])
+    # Build a motif-specific backbone so each bias has recognizable structural priors.
+    if generator_bias == "motif_guided":
+        if motif_type == "chain_like":
+            for idx in range(len(component_ids) - 1):
+                add_edge(component_ids[idx], component_ids[idx + 1])
+        elif motif_type == "ring_like":
+            for idx in range(len(component_ids) - 1):
+                add_edge(component_ids[idx], component_ids[idx + 1])
+            if len(component_ids) > 2:
+                add_edge(component_ids[-1], component_ids[0])
+        elif motif_type == "hub_like":
+            hub_id = component_ids[0]
+            for node_id in component_ids[1:]:
+                add_edge(hub_id, node_id)
+                if float(rng.uniform(0.0, 1.0)) < 0.45:
+                    add_edge(node_id, hub_id)
+        elif motif_type == "mesh_like":
+            for idx in range(len(component_ids) - 1):
+                add_edge(component_ids[idx], component_ids[idx + 1])
+            for idx in range(0, len(component_ids) - 2, 2):
+                add_edge(component_ids[idx], component_ids[idx + 2])
+        elif motif_type == "sparse_random":
+            for idx in range(len(component_ids) - 1):
+                add_edge(component_ids[idx], component_ids[idx + 1])
+        elif motif_type == "dense_random":
+            for idx in range(len(component_ids) - 1):
+                add_edge(component_ids[idx], component_ids[idx + 1])
+            for idx in range(len(component_ids)):
+                for jdx in range(idx + 2, min(len(component_ids), idx + 5)):
+                    if float(rng.uniform(0.0, 1.0)) < 0.55:
+                        add_edge(component_ids[idx], component_ids[jdx])
+    else:
+        # Build a backbone so every circuit has a coherent base path.
+        for idx in range(len(component_ids) - 1):
+            add_edge(component_ids[idx], component_ids[idx + 1])
 
-    if generator_bias == "coherent" and len(component_ids) >= 4:
-        add_edge(component_ids[-2], component_ids[1])
-        add_edge(component_ids[-1], component_ids[0])
+        if generator_bias == "coherent" and len(component_ids) >= 4:
+            add_edge(component_ids[-2], component_ids[1])
+            add_edge(component_ids[-1], component_ids[0])
 
     max_edges = component_count * (component_count - 1)
-    if generator_bias == "coherent":
+    if generator_bias == "motif_guided":
+        min_edges, max_target_edges = _motif_edge_targets(component_count, motif_type=motif_type)
+    elif generator_bias == "coherent":
         min_edges = max(component_count - 1, int(component_count * 1.0))
         max_target_edges = min(max_edges, int(component_count * 1.6))
     elif generator_bias == "boundary":
@@ -323,18 +406,27 @@ def run_search(
     adapter_profile: str = "default",
     target_regime: str = "any",
     generator_bias: str = "random",
+    motif_type: str = "hub_like",
 ) -> list[dict[str, object]]:
     if target_regime not in VALID_TARGET_REGIMES:
         raise ValueError(f"Unsupported target_regime: {target_regime}")
     if generator_bias not in VALID_GENERATOR_BIASES:
         raise ValueError(f"Unsupported generator_bias: {generator_bias}")
+    if motif_type not in VALID_MOTIF_TYPES:
+        raise ValueError(f"Unsupported motif_type: {motif_type}")
 
     rng = np.random.default_rng(seed)
     rows: list[dict[str, object]] = []
 
     for idx in range(num_circuits):
         circuit_id = f"c{idx:04d}"
-        circuit = generate_random_circuit(rng, circuit_id=circuit_id, generator_bias=generator_bias)
+        circuit = generate_random_circuit(
+            rng,
+            circuit_id=circuit_id,
+            generator_bias=generator_bias,
+            target_regime=target_regime,
+            motif_type=motif_type,
+        )
         metrics = compute_circuit_metrics(circuit)
         feature_map = circuit_metrics_to_feature_map(metrics)
         feature_map["case_name"] = circuit_id
@@ -378,6 +470,7 @@ def run_search(
                 "circuit_graph_json": json.dumps(_serialize_circuit_graph(circuit), separators=(",", ":")),
                 "target_regime": target_regime,
                 "generator_bias": generator_bias,
+                "motif_type": motif_type,
             }
         )
 
@@ -416,6 +509,7 @@ def _build_report(
     output_csv: Path,
     target_regime: str,
     generator_bias: str,
+    motif_type: str,
     visualization_paths: Sequence[Path],
     motif_summary: dict[str, object],
     motif_summary_path: Path,
@@ -436,6 +530,7 @@ def _build_report(
         f"- SCE mode: `{sce_mode}`",
         f"- Target regime: `{target_regime}`",
         f"- Generator bias: `{generator_bias}`",
+        f"- Motif type: `{motif_type}`",
         f"- CSV: `{output_csv.as_posix()}`",
         "",
         "## Target Summary",
@@ -564,6 +659,7 @@ def run_experiment(
     adapter_profile: str = "default",
     target_regime: str = "any",
     generator_bias: str = "random",
+    motif_type: str = "hub_like",
     top_n_visualizations: int = 10,
     motif_top_n: int = 10,
 ) -> list[dict[str, object]]:
@@ -574,6 +670,7 @@ def run_experiment(
         adapter_profile=adapter_profile,
         target_regime=target_regime,
         generator_bias=generator_bias,
+        motif_type=motif_type,
     )
     visualization_dir = output_csv.with_name(f"{output_csv.stem}_top")
     visualization_paths = save_top_ranked_visualizations(
@@ -605,6 +702,7 @@ def run_experiment(
             output_csv=output_csv,
             target_regime=target_regime,
             generator_bias=generator_bias,
+            motif_type=motif_type,
             visualization_paths=visualization_paths,
             motif_summary=motif_summary,
             motif_summary_path=motif_summary_path,
@@ -623,6 +721,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sce-mode", type=str, choices=["structural", "system"], default="system")
     parser.add_argument("--target-regime", type=str, choices=sorted(VALID_TARGET_REGIMES), default="any")
     parser.add_argument("--generator-bias", type=str, choices=sorted(VALID_GENERATOR_BIASES), default="random")
+    parser.add_argument("--motif-type", type=str, choices=sorted(VALID_MOTIF_TYPES), default="hub_like")
     parser.add_argument("--motif-top-n", type=int, default=10)
     parser.add_argument("--adapter-profile", type=str, choices=["default", "reference"], default="default")
     return parser
@@ -639,6 +738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         adapter_profile=args.adapter_profile,
         target_regime=args.target_regime,
         generator_bias=args.generator_bias,
+        motif_type=args.motif_type,
         motif_top_n=args.motif_top_n,
     )
     return 0
