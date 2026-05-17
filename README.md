@@ -128,3 +128,20 @@ Run the scaffold demo:
 ```powershell
 python -m experiments.meep_simulation_demo
 ```
+
+## Validation Layer
+
+The simulator-agnostic validation layer compares domain interpretation against SCE output and optional physics-simulation outputs:
+- `sce_photonics.validation.validator.compare_predictions(...)`
+
+It reports:
+- regime agreement (`photonic` vs `SCE`, and `SCE` vs `simulation` when available)
+- confidence gap
+- bounded validation score in `[0, 1]`
+- concise validation notes
+
+Run the validation demo:
+
+```powershell
+python -m experiments.validation_demo
+```
