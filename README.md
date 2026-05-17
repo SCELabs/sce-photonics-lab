@@ -24,6 +24,12 @@ Optional (GDS export adapter):
 python -m pip install gdsfactory
 ```
 
+Optional (MEEP scaffold adapter):
+
+```powershell
+python -m pip install meep
+```
+
 ## Run Tests
 
 ```powershell
@@ -104,4 +110,21 @@ Run with SCE adapter:
 
 ```powershell
 .\.venv\Scripts\python.exe -m experiments.circuit_graph_demo --use-sce --sce-mode system --output results/circuit_graph_demo.csv
+```
+
+## MEEP Adapter Scaffold
+
+An initial MEEP adapter scaffold is available for future physics-based validation:
+- `sce_photonics.adapters.meep_adapter.is_available()`
+- `sce_photonics.adapters.meep_adapter.simulate_graph(...)`
+
+Current behavior is intentionally lightweight:
+- If MEEP is unavailable, a deterministic placeholder result is returned.
+- If MEEP is available, the adapter returns scaffold metadata only.
+- Full FDTD/physics simulation wiring is not implemented yet in this phase.
+
+Run the scaffold demo:
+
+```powershell
+python -m experiments.meep_simulation_demo
 ```
