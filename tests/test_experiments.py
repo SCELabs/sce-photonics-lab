@@ -27,6 +27,11 @@ def test_phase_sweep_produces_expected_row_count() -> None:
     assert len(rows) == 9
     csv_rows = _read_csv_rows(output_csv)
     assert len(csv_rows) == 9
+    assert "fringe_visibility" in csv_rows[0]
+    assert "intensity_contrast" in csv_rows[0]
+    assert "peak_concentration" in csv_rows[0]
+    assert "spectral_concentration" in csv_rows[0]
+    assert "spatial_autocorrelation" in csv_rows[0]
 
 
 def test_random_ensemble_is_deterministic_for_fixed_seed() -> None:
@@ -88,11 +93,23 @@ def test_experiment_scripts_run_without_plotting() -> None:
 def test_phase_sweep_can_use_mocked_sce_adapter(monkeypatch) -> None:
     output_csv = _workspace_test_dir() / "phase_sce.csv"
 
-    def _fake_analyze_field(field, metrics):
+    def _fake_analyze_field(field, metrics, mode=None, debug=False):
+        assert "fringe_visibility" in metrics
+        assert "spectral_concentration" in metrics
         return {
             "regime": "unity",
-            "metrics": {"confidence": 0.9},
+            "metrics": {"confidence": 0.9, "behavior": "stable"},
             "risks": {"collapse_risk": 0.1, "fragmentation_risk": 0.1},
+            "predictor_input_dict": {
+                "faces": 12,
+                "geometry": "symmetric",
+                "mutation": 0.2,
+                "expansion": 0.3,
+                "collapse": 0.7,
+                "noise": 0.1,
+            },
+            "selected_mode": "system",
+            "region_evaluation": {"matched": True, "region_name": "test-region"},
             "raw_result": {"mocked": True},
         }
 
@@ -105,9 +122,16 @@ def test_phase_sweep_can_use_mocked_sce_adapter(monkeypatch) -> None:
         grid_points=31,
         save_plots=False,
         use_sce=True,
+        sce_mode="system",
     )
 
     assert len(rows) == 4
     assert rows[0]["sce_regime"] == "unity"
     assert rows[0]["sce_confidence"] == 0.9
     assert rows[0]["sce_available"] == "True"
+    assert rows[0]["sce_input_faces"] == 12
+    assert rows[0]["sce_input_geometry"] == "symmetric"
+    assert rows[0]["sce_mode"] == "system"
+    assert rows[0]["sce_behavior"] == "stable"
+    assert rows[0]["sce_region_matched"] == "True"
+    assert rows[0]["sce_region_name"] == "test-region"

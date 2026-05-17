@@ -4,9 +4,18 @@ from sce_photonics.field.metrics import (
     classify_regime,
     collapse_risk,
     compute_field_metrics,
+    fringe_visibility,
     fragmentation_risk,
+    hotspot_count,
+    intensity_contrast,
+    intensity_uniformity,
     normalized_intensity_entropy,
+    phase_gradient_disorder,
+    peak_concentration,
     phase_coherence,
+    spatial_autocorrelation,
+    spectral_concentration,
+    spectral_entropy,
 )
 
 
@@ -55,3 +64,63 @@ def test_compute_field_metrics_outputs_and_risks() -> None:
 
     assert coherent_metrics.collapse_risk > collapse_risk(fragmented_intensity, 1.0)
     assert fragmented_metrics.fragmentation_risk > fragmentation_risk(0.0, 1.0)
+
+    assert np.isfinite(coherent_metrics.fringe_visibility)
+    assert np.isfinite(coherent_metrics.intensity_contrast)
+    assert np.isfinite(coherent_metrics.peak_concentration)
+    assert np.isfinite(coherent_metrics.spectral_concentration)
+    assert np.isfinite(coherent_metrics.spectral_entropy)
+    assert np.isfinite(coherent_metrics.spatial_autocorrelation)
+    assert np.isfinite(coherent_metrics.phase_gradient_disorder)
+    assert coherent_metrics.hotspot_count >= 0
+
+
+def test_photonics_native_metrics_are_deterministic_and_bounded() -> None:
+    intensity = np.array(
+        [
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 2.0, 1.0, 2.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, 2.0, 1.0, 2.0],
+        ],
+        dtype=float,
+    )
+
+    visibility = fringe_visibility(intensity)
+    contrast = intensity_contrast(intensity)
+    peak = peak_concentration(intensity)
+    spectral = spectral_concentration(intensity)
+    spec_entropy = spectral_entropy(intensity)
+    spatial = spatial_autocorrelation(intensity)
+    uniformity = intensity_uniformity(intensity)
+    phase = np.array(
+        [
+            [0.0, 0.1, 0.2, 0.3],
+            [0.1, 0.2, 0.4, 0.5],
+            [0.2, 0.4, 0.6, 0.8],
+            [0.3, 0.5, 0.8, 1.0],
+        ],
+        dtype=float,
+    )
+    phase_disorder = phase_gradient_disorder(phase)
+    hotspots = hotspot_count(intensity)
+
+    assert 0.0 <= visibility <= 1.0
+    assert contrast >= 0.0
+    assert 0.0 <= uniformity <= 1.0
+    assert 0.0 <= peak <= 1.0
+    assert 0.0 <= spectral <= 1.0
+    assert 0.0 <= spec_entropy <= 1.0
+    assert spatial >= 0.0
+    assert 0.0 <= phase_disorder <= 1.0
+    assert hotspots >= 0
+
+    assert np.isclose(visibility, fringe_visibility(intensity))
+    assert np.isclose(contrast, intensity_contrast(intensity))
+    assert np.isclose(uniformity, intensity_uniformity(intensity))
+    assert np.isclose(peak, peak_concentration(intensity))
+    assert np.isclose(spectral, spectral_concentration(intensity))
+    assert np.isclose(spec_entropy, spectral_entropy(intensity))
+    assert np.isclose(spatial, spatial_autocorrelation(intensity))
+    assert np.isclose(phase_disorder, phase_gradient_disorder(phase))
+    assert hotspots == hotspot_count(intensity)

@@ -57,10 +57,18 @@ def run_random_ensemble(
                         "trial_index": trial_index,
                         "normalized_intensity_entropy": metrics.normalized_intensity_entropy,
                         "phase_coherence": metrics.phase_coherence,
+                        "fringe_visibility": metrics.fringe_visibility,
+                        "intensity_contrast": metrics.intensity_contrast,
+                        "peak_concentration": metrics.peak_concentration,
+                        "spectral_concentration": metrics.spectral_concentration,
+                        "spatial_autocorrelation": metrics.spatial_autocorrelation,
                         "integration_score": metrics.integration_score,
                         "regime": metrics.regime,
                         "collapse_risk": metrics.collapse_risk,
                         "fragmentation_risk": metrics.fragmentation_risk,
+                        "photonic_regime": "fragmentation_like" if metrics.regime == "fragmentation" else ("unity_like" if metrics.regime == "unity" else "boundary_like"),
+                        "photonic_confidence": 0.8 if metrics.regime in {"fragmentation", "unity"} else 0.7,
+                        "photonic_policy_reason": "Local photonics fallback interpretation (SCE not applied).",
                     }
                 )
     return rows

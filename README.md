@@ -44,6 +44,28 @@ Random source ensemble sweep (writes CSV to `results/random_source_ensemble.csv`
 .\.venv\Scripts\python.exe experiments\random_source_ensemble.py
 ```
 
+Two-source phase sweep with SCE adapter enabled:
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.two_source_phase_sweep --use-sce --output-csv results/two_source_phase_sweep_sce_v2.csv
+```
+
+## Photonics-Native Metrics
+
+To bridge optical fields into SCE-friendly features, the field metrics now include:
+- `fringe_visibility`: global interference modulation strength
+- `intensity_contrast`: relative spread of intensity values
+- `peak_concentration`: dominance of highest-intensity regions
+- `spectral_concentration`: concentration of energy in spatial-frequency space
+- `spatial_autocorrelation`: central autocorrelation peak relative to off-center structure
+
+These complement entropy/coherence so the adapter can encode stronger optical-structure cues before mapping to SCE predictor inputs.
+
+## Regime Outputs
+
+- `sce_regime`: raw regime returned by `sce-engine` (`run_predict` path).
+- `photonic_regime`: photonics-domain interpretation policy layered on top of raw SCE output to surface unity-like/boundary-like/fragmentation-like optical states.
+
 ## Current Status
 
 Phase 1 MVP is complete:
@@ -53,3 +75,4 @@ Phase 1 MVP is complete:
 - Fallback local coherence metrics
 - Basic visualization helpers
 - Reproducible Phase 1B experiment harness for coherence sweeps
+- Phase 1C SCE adapter integration with expanded photonics-native metric bridge
