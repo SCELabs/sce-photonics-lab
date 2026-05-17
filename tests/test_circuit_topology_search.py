@@ -8,6 +8,7 @@ import uuid
 import numpy as np
 
 from experiments.circuit_topology_search import VALID_MOTIF_TYPES, generate_random_circuit, run_experiment, run_search
+from sce_photonics.adapters import gdsfactory_adapter
 
 
 def _workspace_test_dir() -> Path:
@@ -135,3 +136,31 @@ def test_motif_guided_search_is_deterministic_for_fixed_seed() -> None:
         motif_type="hub_like",
     )
     assert rows_a == rows_b
+
+
+def test_gds_export_path_logic_and_report_when_gdsfactory_missing(monkeypatch) -> None:
+    monkeypatch.setattr(gdsfactory_adapter, "_load_gdsfactory", lambda: None)
+
+    workdir = _workspace_test_dir()
+    output_csv = workdir / "topology_export.csv"
+    rows = run_experiment(
+        num_circuits=12,
+        seed=909,
+        output_csv=output_csv,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="motif_guided",
+        motif_type="hub_like",
+        export_gds=True,
+    )
+
+    assert len(rows) == 12
+    report_path = workdir / "topology_export_report.md"
+    assert report_path.exists()
+
+    report_text = report_path.read_text(encoding="utf-8")
+    assert "## GDS Export" in report_text
+    assert "export attempted: `True`" in report_text
+    assert "gdsfactory available: `False`" in report_text
+    assert f"output path: `{(workdir / 'topology_export_best.gds').as_posix()}`" in report_text
+    assert "export status: `skipped_missing_gdsfactory`" in report_text

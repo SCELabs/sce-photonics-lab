@@ -9,6 +9,7 @@ from typing import Sequence
 import numpy as np
 
 from experiments.result_utils import write_csv_rows
+from sce_photonics.adapters import gdsfactory_adapter
 from sce_photonics.adapters.sce_adapter import analyze_features
 from sce_photonics.circuits.components import Coupler, Detector, PhaseShifter, Resonator, Splitter, Waveguide
 from sce_photonics.circuits.graph import PhotonicCircuitGraph
@@ -513,6 +514,7 @@ def _build_report(
     visualization_paths: Sequence[Path],
     motif_summary: dict[str, object],
     motif_summary_path: Path,
+    gds_export_summary: dict[str, object],
 ) -> str:
     if not rows:
         return "# Circuit Topology Search Report\n\nNo rows produced.\n"
@@ -648,6 +650,12 @@ def _build_report(
             lines.append(f"- {line}")
     else:
         lines.append("- none")
+
+    lines.extend(["", "## GDS Export"])
+    lines.append(f"- export attempted: `{bool(gds_export_summary.get('attempted', False))}`")
+    lines.append(f"- gdsfactory available: `{bool(gds_export_summary.get('available', False))}`")
+    lines.append(f"- output path: `{gds_export_summary.get('output_path')}`")
+    lines.append(f"- export status: `{gds_export_summary.get('status', 'not_attempted')}`")
     return "\n".join(lines) + "\n"
 
 
@@ -662,6 +670,8 @@ def run_experiment(
     motif_type: str = "hub_like",
     top_n_visualizations: int = 10,
     motif_top_n: int = 10,
+    export_gds: bool = False,
+    gds_output: Path | None = None,
 ) -> list[dict[str, object]]:
     rows = run_search(
         num_circuits=num_circuits,
@@ -683,6 +693,29 @@ def run_experiment(
     motif_summary_path = output_csv.with_name(f"{output_csv.stem}_motif_summary.json")
     motif_summary_path.parent.mkdir(parents=True, exist_ok=True)
     motif_summary_path.write_text(json.dumps(motif_summary, indent=2), encoding="utf-8")
+
+    gds_export_summary: dict[str, object] = {
+        "attempted": False,
+        "available": bool(gdsfactory_adapter.is_available()),
+        "output_path": None,
+        "status": "not_attempted",
+    }
+    if export_gds and rows:
+        resolved_output = gds_output if gds_output is not None else output_csv.with_name(f"{output_csv.stem}_best.gds")
+        gds_export_summary["attempted"] = True
+        gds_export_summary["output_path"] = resolved_output.as_posix()
+        try:
+            best_payload = json.loads(str(rows[0]["circuit_graph_json"]))
+            best_graph = _deserialize_circuit_graph(best_payload)
+            exported = gdsfactory_adapter.export_graph(best_graph, output_gds=resolved_output)
+            if isinstance(exported, dict) and exported.get("available") is False:
+                gds_export_summary["available"] = False
+                gds_export_summary["status"] = "skipped_missing_gdsfactory"
+            else:
+                gds_export_summary["available"] = True
+                gds_export_summary["status"] = "exported"
+        except Exception as exc:
+            gds_export_summary["status"] = f"error:{exc}"
 
     csv_rows: list[dict[str, object]] = []
     for row in rows:
@@ -706,6 +739,7 @@ def run_experiment(
             visualization_paths=visualization_paths,
             motif_summary=motif_summary,
             motif_summary_path=motif_summary_path,
+            gds_export_summary=gds_export_summary,
         ),
         encoding="utf-8",
     )
@@ -723,6 +757,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--generator-bias", type=str, choices=sorted(VALID_GENERATOR_BIASES), default="random")
     parser.add_argument("--motif-type", type=str, choices=sorted(VALID_MOTIF_TYPES), default="hub_like")
     parser.add_argument("--motif-top-n", type=int, default=10)
+    parser.add_argument("--export-gds", action="store_true")
+    parser.add_argument("--gds-output", type=Path)
     parser.add_argument("--adapter-profile", type=str, choices=["default", "reference"], default="default")
     return parser
 
@@ -740,6 +776,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         generator_bias=args.generator_bias,
         motif_type=args.motif_type,
         motif_top_n=args.motif_top_n,
+        export_gds=args.export_gds,
+        gds_output=args.gds_output,
     )
     return 0
 
