@@ -14,6 +14,13 @@ from sce_photonics.adapters.sce_adapter import analyze_features
 from sce_photonics.circuits.components import Coupler, Detector, PhaseShifter, Resonator, Splitter, Waveguide
 from sce_photonics.circuits.graph import PhotonicCircuitGraph
 from sce_photonics.circuits.simulation import circuit_metrics_to_feature_map, compute_circuit_metrics
+from sce_photonics.learning.generation_priors import (
+    learn_generation_priors,
+    load_generation_priors,
+    resolve_simulation_aligned_prior_controls,
+    save_generation_priors,
+    summarize_generation_priors,
+)
 from sce_photonics.validation.simulation_bridge import simulate_and_classify_from_circuit
 from sce_photonics.validation.validator import compare_predictions
 
@@ -39,6 +46,7 @@ def _edge_params(
     rng: np.random.Generator,
     generator_bias: str,
     target_regime: str = "any",
+    simulation_aligned_controls: dict[str, object] | None = None,
 ) -> tuple[float, float, float]:
     if generator_bias == "motif_guided" and target_regime == "boundary_like":
         # Boundary-oriented prior from motif analysis: moderate loss, coupling around 0.75, phase variance near ~0.2.
@@ -66,12 +74,34 @@ def _edge_params(
             float(rng.uniform(0.20, 0.68)),
         )
     if generator_bias == "simulation_aligned":
-        # Constrained edge prior to reduce high-coupling + high-disorder fragmentation failures.
-        return (
-            float(rng.uniform(0.10, 0.24)),
-            float(rng.uniform(-0.70, 0.70)),
-            float(rng.uniform(0.55, 0.78)),
+        if simulation_aligned_controls is None:
+            # Constrained edge prior to reduce high-coupling + high-disorder fragmentation failures.
+            return (
+                float(rng.uniform(0.10, 0.24)),
+                float(rng.uniform(-0.70, 0.70)),
+                float(rng.uniform(0.55, 0.78)),
+            )
+        targets = dict(simulation_aligned_controls.get("targets", {}))
+        coupling_target = dict(targets.get("average_coupling", {}))
+        loss_target = dict(targets.get("average_loss", {}))
+        phase_var_target = dict(targets.get("phase_variance", {}))
+
+        loss = float(
+            rng.uniform(
+                float(loss_target.get("min", 0.10)),
+                float(loss_target.get("max", 0.24)),
+            )
         )
+        coupling = float(
+            rng.uniform(
+                float(coupling_target.get("min", 0.55)),
+                float(coupling_target.get("max", 0.78)),
+            )
+        )
+        phase_var_max = float(phase_var_target.get("max", 0.16))
+        phase_band = float(np.clip(np.sqrt(max(phase_var_max, 0.0) * 3.0), 0.20, 1.20))
+        phase_shift = float(rng.uniform(-phase_band, phase_band))
+        return loss, phase_shift, coupling
     return (
         float(rng.uniform(0.0, 0.55)),
         float(rng.uniform(-np.pi, np.pi)),
@@ -140,11 +170,15 @@ def generate_random_circuit(
     generator_bias: str = "random",
     target_regime: str = "any",
     motif_type: str = "hub_like",
+    learned_priors: dict[str, object] | None = None,
 ) -> PhotonicCircuitGraph:
     if generator_bias not in VALID_GENERATOR_BIASES:
         raise ValueError(f"Unsupported generator_bias: {generator_bias}")
     if motif_type not in VALID_MOTIF_TYPES:
         raise ValueError(f"Unsupported motif_type: {motif_type}")
+    simulation_aligned_controls: dict[str, object] | None = None
+    if generator_bias == "simulation_aligned" and learned_priors is not None:
+        simulation_aligned_controls = resolve_simulation_aligned_prior_controls(learned_priors, motif_type=motif_type)
     graph = PhotonicCircuitGraph()
     component_count = _component_count_for_bias(rng, generator_bias=generator_bias, target_regime=target_regime)
 
@@ -156,8 +190,12 @@ def generate_random_circuit(
     elif generator_bias == "fragmented":
         type_pool = ["waveguide", "splitter", "coupler", "phase_shifter"]
     elif generator_bias == "simulation_aligned":
-        # Increase phase-shifter prevalence to reduce persistent phase-disorder mismatches.
-        type_pool = ["waveguide", "splitter", "coupler", "resonator", "phase_shifter", "phase_shifter", "phase_shifter"]
+        if simulation_aligned_controls is None:
+            # Increase phase-shifter prevalence to reduce persistent phase-disorder mismatches.
+            type_pool = ["waveguide", "splitter", "coupler", "resonator", "phase_shifter", "phase_shifter", "phase_shifter"]
+        else:
+            extra_phase_weight = max(1, int(simulation_aligned_controls.get("phase_shifter_extra_weight", 1)))
+            type_pool = ["waveguide", "splitter", "coupler", "resonator"] + ["phase_shifter"] * (1 + extra_phase_weight)
     else:
         type_pool = ["waveguide", "splitter", "coupler", "resonator", "phase_shifter"]
     component_types = [str(rng.choice(type_pool)) for _ in range(component_count - 1)]
@@ -177,7 +215,12 @@ def generate_random_circuit(
         edge_key = (source_id, target_id)
         if source_id == target_id or edge_key in used_edges:
             return
-        loss, phase_shift, coupling = _edge_params(rng, generator_bias=generator_bias, target_regime=target_regime)
+        loss, phase_shift, coupling = _edge_params(
+            rng,
+            generator_bias=generator_bias,
+            target_regime=target_regime,
+            simulation_aligned_controls=simulation_aligned_controls,
+        )
         used_edges.add(edge_key)
         graph.connect(
             source_id,
@@ -202,6 +245,8 @@ def generate_random_circuit(
             for node_id in component_ids[1:]:
                 add_edge(hub_id, node_id)
                 backlink_probability = 0.45 if generator_bias == "motif_guided" else 0.20
+                if generator_bias == "simulation_aligned" and simulation_aligned_controls is not None:
+                    backlink_probability = float(simulation_aligned_controls.get("hub_backlink_probability", backlink_probability))
                 if float(rng.uniform(0.0, 1.0)) < backlink_probability:
                     add_edge(node_id, hub_id)
         elif motif_type == "mesh_like":
@@ -232,10 +277,26 @@ def generate_random_circuit(
     if generator_bias == "motif_guided":
         min_edges, max_target_edges = _motif_edge_targets(component_count, motif_type=motif_type)
     elif generator_bias == "simulation_aligned":
-        # Reduce density to mitigate fragmentation from over-connected hub/mesh structures.
         min_edges_raw, max_edges_raw = _motif_edge_targets(component_count, motif_type=motif_type)
-        min_edges = max(component_count - 1, int(round(min_edges_raw * 0.80)))
-        max_target_edges = max(min_edges, int(round(max_edges_raw * 0.80)))
+        if simulation_aligned_controls is None:
+            # Reduce density to mitigate fragmentation from over-connected hub/mesh structures.
+            min_edges = max(component_count - 1, int(round(min_edges_raw * 0.80)))
+            max_target_edges = max(min_edges, int(round(max_edges_raw * 0.80)))
+        else:
+            controls_targets = dict(simulation_aligned_controls.get("targets", {}))
+            edge_density_target = dict(controls_targets.get("edge_density", {}))
+            density_min = float(edge_density_target.get("min", 0.18))
+            density_max = float(edge_density_target.get("max", 0.48))
+            density_min = float(np.clip(density_min, 0.01, 0.95))
+            density_max = float(np.clip(density_max, density_min, 0.95))
+            density_min_edges = int(round(density_min * max_edges))
+            density_max_edges = int(round(density_max * max_edges))
+            scaling = float(np.clip(simulation_aligned_controls.get("edge_density_scaling", 0.80), 0.60, 0.95))
+            motif_min = max(component_count - 1, int(round(min_edges_raw * scaling)))
+            motif_max = max(motif_min, int(round(max_edges_raw * scaling)))
+            min_edges = max(component_count - 1, min(motif_min, density_min_edges))
+            max_target_edges = max(min_edges, max(motif_max, density_max_edges))
+            max_target_edges = min(max_edges, max_target_edges)
     elif generator_bias == "coherent":
         min_edges = max(component_count - 1, int(component_count * 1.0))
         max_target_edges = min(max_edges, int(component_count * 1.6))
@@ -515,6 +576,7 @@ def run_search(
     motif_type: str = "hub_like",
     rank_by: str = "photonic",
     translation_profile: str = "coherence_preserving",
+    learned_priors: dict[str, object] | None = None,
 ) -> list[dict[str, object]]:
     if target_regime not in VALID_TARGET_REGIMES:
         raise ValueError(f"Unsupported target_regime: {target_regime}")
@@ -536,6 +598,7 @@ def run_search(
             generator_bias=generator_bias,
             target_regime=target_regime,
             motif_type=motif_type,
+            learned_priors=learned_priors,
         )
         metrics = compute_circuit_metrics(circuit)
         feature_map = circuit_metrics_to_feature_map(metrics)
@@ -739,6 +802,133 @@ def _primary_score_for_rank_by(row: dict[str, object], rank_by: str) -> float:
     return float(row.get("photonic_confidence", 0.0))
 
 
+def _count_rows_by_label(rows: list[dict[str, object]], key: str, default_label: str = "unknown") -> dict[str, int]:
+    counter: Counter[str] = Counter()
+    for row in rows:
+        label = str(row.get(key, default_label)).strip() or default_label
+        counter[label] += 1
+    return dict(sorted(counter.items()))
+
+
+def _count_mismatch_types(rows: list[dict[str, object]]) -> dict[str, int]:
+    counter: Counter[str] = Counter()
+    for row in rows:
+        labels = [item.strip() for item in str(row.get("mismatch_types", "")).split(",") if item.strip()]
+        if not labels:
+            labels = ["none"]
+        for label in labels:
+            counter[label] += 1
+    return dict(sorted(counter.items()))
+
+
+def summarize_count_delta(
+    baseline_counts: dict[str, int],
+    learned_counts: dict[str, int],
+    *,
+    top_n: int = 5,
+) -> list[str]:
+    labels = sorted(set(baseline_counts.keys()) | set(learned_counts.keys()))
+    deltas: list[tuple[str, int, int, int]] = []
+    for label in labels:
+        baseline_value = int(baseline_counts.get(label, 0))
+        learned_value = int(learned_counts.get(label, 0))
+        deltas.append((label, baseline_value, learned_value, learned_value - baseline_value))
+    deltas.sort(key=lambda item: (abs(item[3]), item[0]), reverse=True)
+    return [
+        f"{label}: {baseline_value} -> {learned_value} (delta {delta:+d})"
+        for label, baseline_value, learned_value, delta in deltas[: max(0, top_n)]
+    ]
+
+
+def summarize_motif_shift(
+    baseline_counts: dict[str, int],
+    learned_counts: dict[str, int],
+) -> tuple[dict[str, dict[str, float | int]], str]:
+    labels = sorted(set(baseline_counts.keys()) | set(learned_counts.keys()))
+    baseline_total = max(1, int(sum(int(value) for value in baseline_counts.values())))
+    learned_total = max(1, int(sum(int(value) for value in learned_counts.values())))
+    shifts: dict[str, dict[str, float | int]] = {}
+    for label in labels:
+        baseline_value = int(baseline_counts.get(label, 0))
+        learned_value = int(learned_counts.get(label, 0))
+        baseline_ratio = float(baseline_value / baseline_total)
+        learned_ratio = float(learned_value / learned_total)
+        shifts[label] = {
+            "baseline_count": baseline_value,
+            "learned_count": learned_value,
+            "baseline_ratio": baseline_ratio,
+            "learned_ratio": learned_ratio,
+            "delta_ratio": learned_ratio - baseline_ratio,
+        }
+
+    if not shifts:
+        return {}, "No motif shift available."
+    largest_label, largest_values = max(
+        shifts.items(),
+        key=lambda item: abs(float(dict(item[1]).get("delta_ratio", 0.0))),
+    )
+    summary = (
+        f"largest shift: {largest_label} "
+        f"{float(largest_values['baseline_ratio']):.3f} -> {float(largest_values['learned_ratio']):.3f} "
+        f"(delta {float(largest_values['delta_ratio']):+.3f})"
+    )
+    return shifts, summary
+
+
+def build_learned_priors_comparison(
+    baseline_rows: list[dict[str, object]],
+    learned_rows: list[dict[str, object]],
+) -> dict[str, object]:
+    baseline_best = baseline_rows[0] if baseline_rows else {}
+    learned_best = learned_rows[0] if learned_rows else {}
+    baseline_best_validation_score = float(baseline_best.get("validation_score", 0.0))
+    learned_best_validation_score = float(learned_best.get("validation_score", 0.0))
+    baseline_avg_validation_score = (
+        float(np.mean([float(row.get("validation_score", 0.0)) for row in baseline_rows]))
+        if baseline_rows
+        else 0.0
+    )
+    learned_avg_validation_score = (
+        float(np.mean([float(row.get("validation_score", 0.0)) for row in learned_rows]))
+        if learned_rows
+        else 0.0
+    )
+
+    baseline_simulation_regime_counts = _count_rows_by_label(baseline_rows, key="simulation_regime")
+    learned_simulation_regime_counts = _count_rows_by_label(learned_rows, key="simulation_regime")
+    baseline_mismatch_counts = _count_mismatch_types(baseline_rows)
+    learned_mismatch_counts = _count_mismatch_types(learned_rows)
+    baseline_motif_counts = _count_rows_by_label(baseline_rows, key="graph_motif")
+    learned_motif_counts = _count_rows_by_label(learned_rows, key="graph_motif")
+    motif_distribution_shift, motif_shift_summary = summarize_motif_shift(
+        baseline_counts=baseline_motif_counts,
+        learned_counts=learned_motif_counts,
+    )
+    mismatch_delta_summary = summarize_count_delta(
+        baseline_counts=baseline_mismatch_counts,
+        learned_counts=learned_mismatch_counts,
+        top_n=5,
+    )
+
+    return {
+        "baseline_best_validation_score": baseline_best_validation_score,
+        "learned_best_validation_score": learned_best_validation_score,
+        "delta_best_validation_score": learned_best_validation_score - baseline_best_validation_score,
+        "baseline_avg_validation_score": baseline_avg_validation_score,
+        "learned_avg_validation_score": learned_avg_validation_score,
+        "delta_avg_validation_score": learned_avg_validation_score - baseline_avg_validation_score,
+        "baseline_best_circuit_id": str(baseline_best.get("circuit_id", "n/a")),
+        "learned_best_circuit_id": str(learned_best.get("circuit_id", "n/a")),
+        "baseline_simulation_regime_counts": baseline_simulation_regime_counts,
+        "learned_simulation_regime_counts": learned_simulation_regime_counts,
+        "baseline_mismatch_counts": baseline_mismatch_counts,
+        "learned_mismatch_counts": learned_mismatch_counts,
+        "motif_distribution_shift": motif_distribution_shift,
+        "mismatch_reduction_summary": mismatch_delta_summary,
+        "motif_shift_summary": motif_shift_summary,
+    }
+
+
 def _build_report(
     rows: list[dict[str, object]],
     num_circuits: int,
@@ -759,6 +949,9 @@ def _build_report(
     validated_diagnostics_path: Path | None = None,
     simulation_aligned_summary: dict[str, object] | None = None,
     translation_profile_summary: dict[str, object] | None = None,
+    learned_generation_priors_summary: dict[str, object] | None = None,
+    learned_priors_comparison: dict[str, object] | None = None,
+    learned_priors_comparison_path: Path | None = None,
 ) -> str:
     if not rows:
         return "# Circuit Topology Search Report\n\nNo rows produced.\n"
@@ -986,6 +1179,49 @@ def _build_report(
             f"- delta avg validation_score (active - baseline): `{float(translation_profile_summary.get('delta_avg_validation_score', 0.0)):.4f}`"
         )
 
+    if learned_generation_priors_summary is not None:
+        lines.extend(["", "## Learned Generation Priors"])
+        priors_input_path = learned_generation_priors_summary.get("input_path")
+        priors_output_path = learned_generation_priors_summary.get("output_path")
+        if priors_input_path is not None:
+            lines.append(f"- priors input path: `{priors_input_path}`")
+        if priors_output_path is not None:
+            lines.append(f"- priors output path: `{priors_output_path}`")
+        summary_lines = list(learned_generation_priors_summary.get("summary_lines", []))
+        if summary_lines:
+            lines.append("- summary:")
+            for line in summary_lines:
+                lines.append(f"  - {line}")
+
+    if learned_priors_comparison is not None and learned_priors_comparison_path is not None:
+        lines.extend(["", "## Learned Priors Comparison"])
+        lines.append(f"- comparison JSON: `{learned_priors_comparison_path.as_posix()}`")
+        lines.append(
+            f"- baseline best validation score: `{float(learned_priors_comparison.get('baseline_best_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- learned-priors best validation score: `{float(learned_priors_comparison.get('learned_best_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- delta best validation score: `{float(learned_priors_comparison.get('delta_best_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- baseline avg validation score: `{float(learned_priors_comparison.get('baseline_avg_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- learned-priors avg validation score: `{float(learned_priors_comparison.get('learned_avg_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- delta avg validation score: `{float(learned_priors_comparison.get('delta_avg_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- best circuit IDs: baseline `{learned_priors_comparison.get('baseline_best_circuit_id', 'n/a')}`, "
+            f"learned `{learned_priors_comparison.get('learned_best_circuit_id', 'n/a')}`"
+        )
+        mismatch_summary = list(learned_priors_comparison.get("mismatch_reduction_summary", []))
+        lines.append(f"- mismatch reduction summary: {' | '.join([str(item) for item in mismatch_summary]) if mismatch_summary else 'none'}")
+        lines.append(f"- motif shift summary: {learned_priors_comparison.get('motif_shift_summary', 'none')}")
+
     if validated_diagnostics is not None and validated_diagnostics_path is not None:
         top_validated = list(validated_diagnostics.get("top_10_by_validation_score", []))
         lines.extend(["", "## Validated Ranking Diagnostics"])
@@ -1033,18 +1269,97 @@ def run_experiment(
     motif_top_n: int = 10,
     export_gds: bool = False,
     gds_output: Path | None = None,
+    learn_priors: bool = False,
+    priors_output: Path = Path("results/learned_generation_priors.json"),
+    priors_input: Path | None = None,
+    compare_learned_priors: bool = False,
 ) -> list[dict[str, object]]:
-    rows = run_search(
-        num_circuits=num_circuits,
-        seed=seed,
-        sce_mode=sce_mode,
-        adapter_profile=adapter_profile,
-        target_regime=target_regime,
-        generator_bias=generator_bias,
-        motif_type=motif_type,
-        rank_by=rank_by,
-        translation_profile=translation_profile,
-    )
+    loaded_priors: dict[str, object] | None = None
+    learned_generation_priors_summary: dict[str, object] | None = None
+    learned_priors_comparison: dict[str, object] | None = None
+    learned_priors_comparison_path: Path | None = None
+    compare_mode_enabled = compare_learned_priors
+
+    if compare_mode_enabled:
+        if rank_by != "validated" or generator_bias != "simulation_aligned" or not learn_priors:
+            raise ValueError(
+                "--compare-learned-priors requires --rank-by validated, --generator-bias simulation_aligned, and --learn-priors."
+            )
+        if priors_input is not None:
+            raise ValueError("--compare-learned-priors cannot be combined with --priors-input.")
+
+    if priors_input is not None:
+        loaded_priors = load_generation_priors(priors_input)
+        learned_generation_priors_summary = {
+            "input_path": priors_input.as_posix(),
+            "output_path": None,
+            "summary_lines": summarize_generation_priors(loaded_priors),
+        }
+
+    if compare_mode_enabled:
+        baseline_rows = run_search(
+            num_circuits=num_circuits,
+            seed=seed,
+            sce_mode=sce_mode,
+            adapter_profile=adapter_profile,
+            target_regime=target_regime,
+            generator_bias=generator_bias,
+            motif_type=motif_type,
+            rank_by=rank_by,
+            translation_profile=translation_profile,
+            learned_priors=None,
+        )
+        learned_priors = learn_generation_priors(baseline_rows, top_n=25)
+        save_generation_priors(learned_priors, priors_output)
+        loaded_priors = learned_priors
+        learned_generation_priors_summary = {
+            "input_path": None,
+            "output_path": priors_output.as_posix(),
+            "summary_lines": summarize_generation_priors(learned_priors),
+        }
+        rows = run_search(
+            num_circuits=num_circuits,
+            seed=seed,
+            sce_mode=sce_mode,
+            adapter_profile=adapter_profile,
+            target_regime=target_regime,
+            generator_bias=generator_bias,
+            motif_type=motif_type,
+            rank_by=rank_by,
+            translation_profile=translation_profile,
+            learned_priors=learned_priors,
+        )
+        learned_priors_comparison = build_learned_priors_comparison(
+            baseline_rows=baseline_rows,
+            learned_rows=rows,
+        )
+        learned_priors_comparison_path = output_csv.with_name(f"{output_csv.stem}_learned_priors_comparison.json")
+        learned_priors_comparison_path.parent.mkdir(parents=True, exist_ok=True)
+        learned_priors_comparison_path.write_text(json.dumps(learned_priors_comparison, indent=2), encoding="utf-8")
+    else:
+        rows = run_search(
+            num_circuits=num_circuits,
+            seed=seed,
+            sce_mode=sce_mode,
+            adapter_profile=adapter_profile,
+            target_regime=target_regime,
+            generator_bias=generator_bias,
+            motif_type=motif_type,
+            rank_by=rank_by,
+            translation_profile=translation_profile,
+            learned_priors=loaded_priors,
+        )
+
+        if learn_priors:
+            if rank_by != "validated":
+                raise ValueError("--learn-priors requires --rank-by validated.")
+            learned_priors = learn_generation_priors(rows, top_n=25)
+            save_generation_priors(learned_priors, priors_output)
+            learned_generation_priors_summary = {
+                "input_path": priors_input.as_posix() if priors_input is not None else None,
+                "output_path": priors_output.as_posix(),
+                "summary_lines": summarize_generation_priors(learned_priors),
+            }
     visualization_dir = output_csv.with_name(f"{output_csv.stem}_top")
     visualization_paths = save_top_ranked_visualizations(
         rows=rows,
@@ -1171,8 +1486,20 @@ def run_experiment(
         )
         aligned_best = rows[0]
         baseline_best = baseline_rows[0] if baseline_rows else {}
+        constraints_applied = _simulation_aligned_constraints()
+        if loaded_priors is not None:
+            controls = resolve_simulation_aligned_prior_controls(loaded_priors, motif_type=motif_type)
+            constraints_applied = {
+                **constraints_applied,
+                "learned_priors": {
+                    "edge_density_scaling": float(controls.get("edge_density_scaling", 0.80)),
+                    "hub_backlink_probability": float(controls.get("hub_backlink_probability", 0.20)),
+                    "motif_preference_score": float(controls.get("motif_preference_score", 0.0)),
+                    "mismatch_penalty_strength": float(controls.get("mismatch_penalty_strength", 0.0)),
+                },
+            }
         simulation_aligned_summary = {
-            "constraints_applied": _simulation_aligned_constraints(),
+            "constraints_applied": constraints_applied,
             "circuit_id": str(aligned_best.get("circuit_id", "n/a")),
             "primary_score": _primary_score_for_rank_by(aligned_best, rank_by=rank_by),
             "validation_score": float(aligned_best.get("validation_score", 0.0)),
@@ -1197,6 +1524,7 @@ def run_experiment(
             motif_type=motif_type,
             rank_by=rank_by,
             translation_profile="default",
+            learned_priors=loaded_priors,
         )
         active_best_validation = float(rows[0].get("validation_score", 0.0))
         baseline_best_validation = float(baseline_default_rows[0].get("validation_score", 0.0)) if baseline_default_rows else 0.0
@@ -1247,6 +1575,9 @@ def run_experiment(
             validated_diagnostics_path=validated_diagnostics_path if validated_diagnostics is not None else None,
             simulation_aligned_summary=simulation_aligned_summary,
             translation_profile_summary=translation_profile_summary,
+            learned_generation_priors_summary=learned_generation_priors_summary,
+            learned_priors_comparison=learned_priors_comparison,
+            learned_priors_comparison_path=learned_priors_comparison_path,
         ),
         encoding="utf-8",
     )
@@ -1266,6 +1597,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rank-by", type=str, choices=sorted(VALID_RANK_BY), default="photonic")
     parser.add_argument("--translation-profile", type=str, choices=["default", "coherence_preserving"], default="coherence_preserving")
     parser.add_argument("--motif-top-n", type=int, default=10)
+    parser.add_argument("--learn-priors", action="store_true")
+    parser.add_argument("--compare-learned-priors", action="store_true")
+    parser.add_argument("--priors-output", type=Path, default=Path("results/learned_generation_priors.json"))
+    parser.add_argument("--priors-input", type=Path)
     parser.add_argument("--export-gds", action="store_true")
     parser.add_argument("--gds-output", type=Path)
     parser.add_argument("--adapter-profile", type=str, choices=["default", "reference"], default="default")
@@ -1289,6 +1624,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         motif_top_n=args.motif_top_n,
         export_gds=args.export_gds,
         gds_output=args.gds_output,
+        learn_priors=args.learn_priors,
+        compare_learned_priors=args.compare_learned_priors,
+        priors_output=args.priors_output,
+        priors_input=args.priors_input,
     )
     return 0
 
