@@ -64,6 +64,46 @@ def test_generation_priors_save_load_roundtrip() -> None:
     assert loaded == priors
 
 
+def test_learn_generation_priors_prefers_adjusted_score_when_present() -> None:
+    rows = [
+        {
+            "circuit_id": "a",
+            "validation_score": 0.95,
+            "adjusted_validation_score": 0.55,
+            "photonic_confidence": 0.8,
+            "combined_confidence": 0.8,
+            "average_coupling": 0.62,
+            "average_loss": 0.16,
+            "phase_variance": 0.12,
+            "edge_density": 0.22,
+            "motif_type": "dense_random",
+            "graph_motif": "dense_random",
+            "mismatch_types": "boundary_vs_fragmented",
+        },
+        {
+            "circuit_id": "b",
+            "validation_score": 0.70,
+            "adjusted_validation_score": 0.90,
+            "photonic_confidence": 0.8,
+            "combined_confidence": 0.8,
+            "average_coupling": 0.64,
+            "average_loss": 0.17,
+            "phase_variance": 0.13,
+            "edge_density": 0.20,
+            "motif_type": "chain_like",
+            "graph_motif": "chain_like",
+            "mismatch_types": "none",
+        },
+    ]
+    priors = learn_generation_priors(rows, top_n=1)
+    learned_from = dict(priors.get("learned_from", {}))
+    assert learned_from.get("score_field") == "adjusted_validation_score"
+    motif_preferences = dict(priors.get("motif_preferences", {}))
+    assert float(dict(motif_preferences.get("chain_like", {})).get("score", 0.0)) >= float(
+        dict(motif_preferences.get("dense_random", {})).get("score", 0.0)
+    )
+
+
 def test_run_experiment_learn_priors_writes_json_and_report_section() -> None:
     workdir = _workspace_test_dir()
     output_csv = workdir / "topology_learned_priors.csv"
@@ -213,6 +253,8 @@ def test_compare_learned_priors_json_contains_required_keys() -> None:
         "learned_simulation_regime_counts",
         "baseline_mismatch_counts",
         "learned_mismatch_counts",
+        "baseline_motif_distribution",
+        "learned_motif_distribution",
         "motif_distribution_shift",
     }
     assert required.issubset(set(payload.keys()))
@@ -253,3 +295,65 @@ def test_compare_learned_priors_metrics_are_deterministic_for_fixed_seed() -> No
     comparison_a = json.loads((workdir / "compare_det_a_learned_priors_comparison.json").read_text(encoding="utf-8"))
     comparison_b = json.loads((workdir / "compare_det_b_learned_priors_comparison.json").read_text(encoding="utf-8"))
     assert comparison_a == comparison_b
+
+
+def test_compare_json_includes_adjusted_metrics_for_adjusted_rank_mode() -> None:
+    workdir = _workspace_test_dir()
+    output_csv = workdir / "compare_adjusted_metrics.csv"
+    run_experiment(
+        num_circuits=40,
+        seed=8989,
+        output_csv=output_csv,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="adjusted_validated",
+        learn_priors=True,
+        compare_learned_priors=True,
+        priors_output=workdir / "compare_adjusted_metrics_priors.json",
+    )
+
+    comparison = json.loads((workdir / "compare_adjusted_metrics_learned_priors_comparison.json").read_text(encoding="utf-8"))
+    required_adjusted = {
+        "baseline_best_adjusted_validation_score",
+        "learned_best_adjusted_validation_score",
+        "delta_best_adjusted_validation_score",
+        "baseline_avg_adjusted_validation_score",
+        "learned_avg_adjusted_validation_score",
+        "delta_avg_adjusted_validation_score",
+        "baseline_simulation_target_match_count",
+        "learned_simulation_target_match_count",
+        "delta_simulation_target_match_count",
+    }
+    assert required_adjusted.issubset(set(comparison.keys()))
+
+
+def test_compare_learned_priors_with_all_motifs_reports_distribution_shift() -> None:
+    workdir = _workspace_test_dir()
+    output_csv = workdir / "compare_all_motifs.csv"
+    run_experiment(
+        num_circuits=80,
+        seed=8080,
+        output_csv=output_csv,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="validated",
+        learn_priors=True,
+        compare_learned_priors=True,
+        priors_output=workdir / "compare_all_motifs_priors.json",
+    )
+
+    comparison_path = workdir / "compare_all_motifs_learned_priors_comparison.json"
+    comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
+    assert dict(comparison.get("motif_distribution_shift", {}))
+    assert dict(comparison.get("baseline_motif_distribution", {}))
+    assert dict(comparison.get("learned_motif_distribution", {}))
+
+    report_text = (workdir / "compare_all_motifs_report.md").read_text(encoding="utf-8")
+    assert "baseline motif distribution:" in report_text
+    assert "learned motif distribution:" in report_text
+    assert "motif shifts:" in report_text
+    assert "top motif preferences from learned priors:" in report_text

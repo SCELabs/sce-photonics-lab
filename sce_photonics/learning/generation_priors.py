@@ -29,11 +29,20 @@ def _as_float(row: dict[str, object], key: str, default: float = 0.0) -> float:
         return float(default)
 
 
+def _preferred_score_field(rows: Iterable[dict[str, object]]) -> str:
+    for row in rows:
+        if "adjusted_validation_score" in row:
+            return "adjusted_validation_score"
+    return "validation_score"
+
+
 def _validated_rows_sorted(rows: Iterable[dict[str, object]]) -> list[dict[str, object]]:
-    validated_rows = [dict(row) for row in rows if "validation_score" in row]
+    rows_list = [dict(row) for row in rows]
+    score_field = _preferred_score_field(rows_list)
+    validated_rows = [dict(row) for row in rows_list if "validation_score" in row]
     validated_rows.sort(
         key=lambda row: (
-            _as_float(row, "validation_score"),
+            _as_float(row, score_field),
             _as_float(row, "photonic_confidence"),
             _as_float(row, "combined_confidence"),
             str(row.get("circuit_id", "")),
@@ -85,7 +94,9 @@ def learn_generation_priors(rows: Iterable[dict[str, object]], top_n: int = 25) 
     if top_n <= 0:
         raise ValueError("top_n must be a positive integer.")
 
-    validated_rows = _validated_rows_sorted(rows)
+    rows_list = [dict(row) for row in rows]
+    score_field = _preferred_score_field(rows_list)
+    validated_rows = _validated_rows_sorted(rows_list)
     if not validated_rows:
         raise ValueError("No validated rows available to learn generation priors.")
 
@@ -99,7 +110,7 @@ def learn_generation_priors(rows: Iterable[dict[str, object]], top_n: int = 25) 
     }
 
     weighted_top_validation_mean = float(
-        np.average(np.array([_as_float(row, "validation_score") for row in top_rows], dtype=float), weights=weights)
+        np.average(np.array([_as_float(row, score_field) for row in top_rows], dtype=float), weights=weights)
     )
     total_weight = float(np.sum(weights))
 
@@ -112,7 +123,7 @@ def learn_generation_priors(rows: Iterable[dict[str, object]], top_n: int = 25) 
             weighted_motif_validation[motif] = 0.0
         row_weight = float(weights[idx])
         weighted_motif_counts[motif] += row_weight
-        weighted_motif_validation[motif] += row_weight * _as_float(row, "validation_score")
+        weighted_motif_validation[motif] += row_weight * _as_float(row, score_field)
 
     motif_preferences: dict[str, dict[str, float]] = {}
     for motif in sorted(weighted_motif_counts.keys()):
@@ -154,7 +165,8 @@ def learn_generation_priors(rows: Iterable[dict[str, object]], top_n: int = 25) 
             "row_count": int(len(validated_rows)),
             "top_n_requested": int(top_n),
             "top_n_used": int(selected_count),
-            "rank_by": "validated",
+            "rank_by": "adjusted_validated" if score_field == "adjusted_validation_score" else "validated",
+            "score_field": score_field,
         },
         "targets": targets,
         "motif_preferences": motif_preferences,

@@ -8,7 +8,13 @@ import uuid
 import numpy as np
 
 import experiments.circuit_topology_search as topology_module
-from experiments.circuit_topology_search import VALID_MOTIF_TYPES, generate_random_circuit, run_experiment, run_search
+from experiments.circuit_topology_search import (
+    VALID_MOTIF_TYPES,
+    compute_regime_escape_scoring,
+    generate_random_circuit,
+    run_experiment,
+    run_search,
+)
 from sce_photonics.adapters import gdsfactory_adapter
 
 
@@ -186,6 +192,132 @@ def test_simulation_aligned_search_is_deterministic_for_fixed_seed() -> None:
         rank_by="validated",
     )
     assert rows_a == rows_b
+
+
+def test_all_motif_search_includes_multiple_motif_types() -> None:
+    rows = run_search(
+        num_circuits=48,
+        seed=9393,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="validated",
+    )
+    motif_types = {str(row.get("motif_type", "")) for row in rows}
+    assert motif_types.issubset(VALID_MOTIF_TYPES)
+    assert len(motif_types) >= 2
+
+
+def test_all_motif_search_is_deterministic_for_fixed_seed() -> None:
+    rows_a = run_search(
+        num_circuits=30,
+        seed=9494,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="validated",
+    )
+    rows_b = run_search(
+        num_circuits=30,
+        seed=9494,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="validated",
+    )
+    assert rows_a == rows_b
+
+
+def test_adjusted_score_equals_raw_when_target_regime_any() -> None:
+    rows = run_search(
+        num_circuits=20,
+        seed=5153,
+        sce_mode="system",
+        target_regime="any",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="adjusted_validated",
+    )
+    assert rows
+    for row in rows:
+        assert float(row["adjusted_validation_score"]) == float(row["validation_score"])
+
+
+def test_boundary_like_target_penalizes_fragmentation_more_than_unity() -> None:
+    fragmentation = compute_regime_escape_scoring(
+        target_regime="boundary_like",
+        simulation_regime="fragmentation_like",
+        validation_score=0.70,
+    )
+    unity = compute_regime_escape_scoring(
+        target_regime="boundary_like",
+        simulation_regime="unity_like",
+        validation_score=0.70,
+    )
+    assert float(fragmentation["regime_failure_penalty"]) > float(unity["regime_failure_penalty"])
+    assert float(fragmentation["adjusted_validation_score"]) < float(unity["adjusted_validation_score"])
+
+
+def test_adjusted_validated_ranking_is_deterministic_for_fixed_seed() -> None:
+    rows_a = run_search(
+        num_circuits=20,
+        seed=5253,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="adjusted_validated",
+    )
+    rows_b = run_search(
+        num_circuits=20,
+        seed=5253,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="adjusted_validated",
+    )
+    assert rows_a == rows_b
+
+
+def test_adjusted_validated_output_contains_regime_escape_columns() -> None:
+    rows = run_search(
+        num_circuits=16,
+        seed=5353,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="adjusted_validated",
+    )
+    assert rows
+    first = rows[0]
+    expected = {
+        "simulation_target_match",
+        "simulation_target_distance",
+        "regime_escape_bonus",
+        "regime_failure_penalty",
+        "adjusted_validation_score",
+    }
+    assert expected.issubset(set(first.keys()))
+
+    workdir = _workspace_test_dir()
+    output_csv = workdir / "adjusted_columns.csv"
+    run_experiment(
+        num_circuits=12,
+        seed=5454,
+        output_csv=output_csv,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="all",
+        rank_by="adjusted_validated",
+    )
+    csv_rows = _read_rows(output_csv)
+    assert expected.issubset(set(csv_rows[0].keys()))
 
 
 def test_validated_ranking_mode_is_deterministic_for_fixed_seed() -> None:
