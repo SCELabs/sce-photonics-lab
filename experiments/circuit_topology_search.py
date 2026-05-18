@@ -18,7 +18,7 @@ from sce_photonics.validation.simulation_bridge import simulate_and_classify_fro
 from sce_photonics.validation.validator import compare_predictions
 
 VALID_TARGET_REGIMES = {"any", "unity_like", "boundary_like", "fragmentation_like"}
-VALID_GENERATOR_BIASES = {"random", "coherent", "boundary", "fragmented", "motif_guided"}
+VALID_GENERATOR_BIASES = {"random", "coherent", "boundary", "fragmented", "motif_guided", "simulation_aligned"}
 VALID_MOTIF_TYPES = {"hub_like", "mesh_like", "ring_like", "chain_like", "sparse_random", "dense_random"}
 VALID_RANK_BY = {"photonic", "combined", "validated"}
 
@@ -65,6 +65,13 @@ def _edge_params(
             float(rng.uniform(-np.pi, np.pi)),
             float(rng.uniform(0.20, 0.68)),
         )
+    if generator_bias == "simulation_aligned":
+        # Constrained edge prior to reduce high-coupling + high-disorder fragmentation failures.
+        return (
+            float(rng.uniform(0.10, 0.24)),
+            float(rng.uniform(-0.70, 0.70)),
+            float(rng.uniform(0.55, 0.78)),
+        )
     return (
         float(rng.uniform(0.0, 0.55)),
         float(rng.uniform(-np.pi, np.pi)),
@@ -81,6 +88,14 @@ def _component_count_for_bias(rng: np.random.Generator, generator_bias: str, tar
         if target_regime == "unity_like":
             return int(rng.integers(5, 10))
         return int(rng.integers(8, 14))
+    if generator_bias == "simulation_aligned":
+        if target_regime == "boundary_like":
+            return int(rng.integers(9, 13))
+        if target_regime == "fragmentation_like":
+            return int(rng.integers(10, 14))
+        if target_regime == "unity_like":
+            return int(rng.integers(6, 10))
+        return int(rng.integers(8, 13))
     if generator_bias not in VALID_GENERATOR_BIASES:
         raise ValueError(f"Unsupported generator_bias: {generator_bias}")
     if generator_bias == "coherent":
@@ -109,6 +124,16 @@ def _motif_edge_targets(node_count: int, motif_type: str) -> tuple[int, int]:
     return node_count, min(max_edges, node_count * 3)
 
 
+def _simulation_aligned_constraints() -> dict[str, object]:
+    return {
+        "max_average_coupling_target": 0.78,
+        "hub_backlink_probability": 0.20,
+        "phase_shifter_bias": "increased",
+        "edge_density_scaling": 0.80,
+        "phase_shift_band": "[-0.70, 0.70]",
+    }
+
+
 def generate_random_circuit(
     rng: np.random.Generator,
     circuit_id: str,
@@ -130,6 +155,9 @@ def generate_random_circuit(
         type_pool = ["waveguide", "splitter", "coupler", "phase_shifter", "resonator"]
     elif generator_bias == "fragmented":
         type_pool = ["waveguide", "splitter", "coupler", "phase_shifter"]
+    elif generator_bias == "simulation_aligned":
+        # Increase phase-shifter prevalence to reduce persistent phase-disorder mismatches.
+        type_pool = ["waveguide", "splitter", "coupler", "resonator", "phase_shifter", "phase_shifter", "phase_shifter"]
     else:
         type_pool = ["waveguide", "splitter", "coupler", "resonator", "phase_shifter"]
     component_types = [str(rng.choice(type_pool)) for _ in range(component_count - 1)]
@@ -160,7 +188,7 @@ def generate_random_circuit(
         )
 
     # Build a motif-specific backbone so each bias has recognizable structural priors.
-    if generator_bias == "motif_guided":
+    if generator_bias in {"motif_guided", "simulation_aligned"}:
         if motif_type == "chain_like":
             for idx in range(len(component_ids) - 1):
                 add_edge(component_ids[idx], component_ids[idx + 1])
@@ -173,7 +201,8 @@ def generate_random_circuit(
             hub_id = component_ids[0]
             for node_id in component_ids[1:]:
                 add_edge(hub_id, node_id)
-                if float(rng.uniform(0.0, 1.0)) < 0.45:
+                backlink_probability = 0.45 if generator_bias == "motif_guided" else 0.20
+                if float(rng.uniform(0.0, 1.0)) < backlink_probability:
                     add_edge(node_id, hub_id)
         elif motif_type == "mesh_like":
             for idx in range(len(component_ids) - 1):
@@ -202,6 +231,11 @@ def generate_random_circuit(
     max_edges = component_count * (component_count - 1)
     if generator_bias == "motif_guided":
         min_edges, max_target_edges = _motif_edge_targets(component_count, motif_type=motif_type)
+    elif generator_bias == "simulation_aligned":
+        # Reduce density to mitigate fragmentation from over-connected hub/mesh structures.
+        min_edges_raw, max_edges_raw = _motif_edge_targets(component_count, motif_type=motif_type)
+        min_edges = max(component_count - 1, int(round(min_edges_raw * 0.80)))
+        max_target_edges = max(min_edges, int(round(max_edges_raw * 0.80)))
     elif generator_bias == "coherent":
         min_edges = max(component_count - 1, int(component_count * 1.0))
         max_target_edges = min(max_edges, int(component_count * 1.6))
@@ -690,6 +724,14 @@ def _build_validated_diagnostics(rows: list[dict[str, object]]) -> dict[str, obj
     }
 
 
+def _primary_score_for_rank_by(row: dict[str, object], rank_by: str) -> float:
+    if rank_by == "validated":
+        return float(row.get("validation_score", 0.0))
+    if rank_by == "combined":
+        return float(row.get("combined_confidence", 0.0))
+    return float(row.get("photonic_confidence", 0.0))
+
+
 def _build_report(
     rows: list[dict[str, object]],
     num_circuits: int,
@@ -708,6 +750,7 @@ def _build_report(
     validation_summary_path: Path,
     validated_diagnostics: dict[str, object] | None = None,
     validated_diagnostics_path: Path | None = None,
+    simulation_aligned_summary: dict[str, object] | None = None,
 ) -> str:
     if not rows:
         return "# Circuit Topology Search Report\n\nNo rows produced.\n"
@@ -893,6 +936,26 @@ def _build_report(
     if mismatch_notes:
         lines.append(f"- mismatch_diagnosis: {' | '.join([str(item) for item in mismatch_notes])}")
 
+    if simulation_aligned_summary is not None:
+        constraints = dict(simulation_aligned_summary.get("constraints_applied", {}))
+        baseline = dict(simulation_aligned_summary.get("baseline_motif_guided", {}))
+        lines.extend(["", "## Simulation-Aligned Constraints"])
+        lines.append(f"- constraints applied: `{json.dumps(constraints, sort_keys=True)}`")
+        lines.extend(["", "## Baseline Comparison"])
+        lines.append(
+            f"- motif_guided baseline best: circuit `{baseline.get('circuit_id', 'n/a')}`, "
+            f"score `{float(baseline.get('primary_score', 0.0)):.4f}`, "
+            f"validation `{float(baseline.get('validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- simulation_aligned best: circuit `{simulation_aligned_summary.get('circuit_id', 'n/a')}`, "
+            f"score `{float(simulation_aligned_summary.get('primary_score', 0.0)):.4f}`, "
+            f"validation `{float(simulation_aligned_summary.get('validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- delta primary score (aligned - baseline): `{float(simulation_aligned_summary.get('delta_primary_score', 0.0)):.4f}`"
+        )
+
     if validated_diagnostics is not None and validated_diagnostics_path is not None:
         top_validated = list(validated_diagnostics.get("top_10_by_validation_score", []))
         lines.extend(["", "## Validated Ranking Diagnostics"])
@@ -1057,6 +1120,34 @@ def run_experiment(
         validated_diagnostics_path.parent.mkdir(parents=True, exist_ok=True)
         validated_diagnostics_path.write_text(json.dumps(validated_diagnostics, indent=2), encoding="utf-8")
 
+    simulation_aligned_summary: dict[str, object] | None = None
+    if generator_bias == "simulation_aligned" and rows:
+        baseline_rows = run_search(
+            num_circuits=num_circuits,
+            seed=seed,
+            sce_mode=sce_mode,
+            adapter_profile=adapter_profile,
+            target_regime=target_regime,
+            generator_bias="motif_guided",
+            motif_type=motif_type,
+            rank_by=rank_by,
+        )
+        aligned_best = rows[0]
+        baseline_best = baseline_rows[0] if baseline_rows else {}
+        simulation_aligned_summary = {
+            "constraints_applied": _simulation_aligned_constraints(),
+            "circuit_id": str(aligned_best.get("circuit_id", "n/a")),
+            "primary_score": _primary_score_for_rank_by(aligned_best, rank_by=rank_by),
+            "validation_score": float(aligned_best.get("validation_score", 0.0)),
+            "baseline_motif_guided": {
+                "circuit_id": str(baseline_best.get("circuit_id", "n/a")),
+                "primary_score": _primary_score_for_rank_by(baseline_best, rank_by=rank_by) if baseline_best else 0.0,
+                "validation_score": float(baseline_best.get("validation_score", 0.0)) if baseline_best else 0.0,
+            },
+            "delta_primary_score": _primary_score_for_rank_by(aligned_best, rank_by=rank_by)
+            - (_primary_score_for_rank_by(baseline_best, rank_by=rank_by) if baseline_best else 0.0),
+        }
+
     csv_rows: list[dict[str, object]] = []
     for row in rows:
         csv_row = dict(row)
@@ -1085,6 +1176,7 @@ def run_experiment(
             validation_summary_path=validation_summary_path,
             validated_diagnostics=validated_diagnostics,
             validated_diagnostics_path=validated_diagnostics_path if validated_diagnostics is not None else None,
+            simulation_aligned_summary=simulation_aligned_summary,
         ),
         encoding="utf-8",
     )

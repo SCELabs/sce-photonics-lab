@@ -131,6 +131,21 @@ def test_motif_guided_generation_accepts_all_motif_types() -> None:
         assert graph.number_of_nodes() == len(circuit.components())
 
 
+def test_simulation_aligned_generation_produces_valid_circuits() -> None:
+    rng = np.random.default_rng(7777)
+    circuit = generate_random_circuit(
+        rng=rng,
+        circuit_id="sim_aligned_case",
+        generator_bias="simulation_aligned",
+        target_regime="boundary_like",
+        motif_type="hub_like",
+    )
+    assert len(circuit.components()) >= 2
+    assert len(circuit.connections()) >= 1
+    graph = circuit.to_networkx()
+    assert graph.number_of_nodes() == len(circuit.components())
+
+
 def test_motif_guided_search_is_deterministic_for_fixed_seed() -> None:
     rows_a = run_search(
         num_circuits=20,
@@ -147,6 +162,28 @@ def test_motif_guided_search_is_deterministic_for_fixed_seed() -> None:
         target_regime="boundary_like",
         generator_bias="motif_guided",
         motif_type="hub_like",
+    )
+    assert rows_a == rows_b
+
+
+def test_simulation_aligned_search_is_deterministic_for_fixed_seed() -> None:
+    rows_a = run_search(
+        num_circuits=18,
+        seed=8181,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="hub_like",
+        rank_by="validated",
+    )
+    rows_b = run_search(
+        num_circuits=18,
+        seed=8181,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="hub_like",
+        rank_by="validated",
     )
     assert rows_a == rows_b
 
@@ -304,3 +341,22 @@ def test_validation_mismatch_notes_appear_when_simulation_disagrees(monkeypatch)
     notes = [str(item).lower() for item in mismatch.get("notes", [])]
     assert notes
     assert any("mismatch" in note or "disagree" in note or "diverge" in note for note in notes)
+
+
+def test_simulation_aligned_search_runs_and_reports_constraints() -> None:
+    workdir = _workspace_test_dir()
+    output_csv = workdir / "topology_sim_aligned.csv"
+    rows = run_experiment(
+        num_circuits=16,
+        seed=9191,
+        output_csv=output_csv,
+        sce_mode="system",
+        target_regime="boundary_like",
+        generator_bias="simulation_aligned",
+        motif_type="hub_like",
+        rank_by="validated",
+    )
+    assert rows
+    report_text = (workdir / "topology_sim_aligned_report.md").read_text(encoding="utf-8")
+    assert "## Simulation-Aligned Constraints" in report_text
+    assert "## Baseline Comparison" in report_text
