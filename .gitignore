@@ -7,3 +7,14 @@ results/
 dist/
 build/
 *.egg-info/
+
+# Aegis runtime artifacts
+.aegis/runs/
+.aegis/session.jsonl
+.aegis/budget.json
+.aegis/control.json
+.aegis/secrets.json
+
+# Generated experiment outputs
+results/
+
