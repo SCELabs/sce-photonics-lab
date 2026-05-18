@@ -57,6 +57,8 @@ def _build_report(
         f"- confidence_gap: `{float(validation_summary.get('confidence_gap', 0.0)):.4f}`",
         f"- validation_score: `{float(validation_summary.get('validation_score', 0.0)):.4f}`",
         f"- notes: {validation_summary.get('notes', '')}",
+        f"- simulation_phase_gradient_disorder: `{float(dict(validation_summary.get('simulation_metrics', {})).get('phase_gradient_disorder', 0.0)):.4f}`",
+        f"- simulation_spectral_entropy: `{float(dict(validation_summary.get('simulation_metrics', {})).get('spectral_entropy', 0.0)):.4f}`",
         "",
         "## GDS Export",
         f"- gdsfactory available: `{gds_available}`",
@@ -73,6 +75,16 @@ def _build_report(
         f"- average connection_count: `{float(motif_averages.get('connection_count', 0.0)):.3f}`",
         f"- average edge_density: `{float(motif_averages.get('edge_density', 0.0)):.3f}`",
     ]
+    mismatch = dict(validation_summary.get("mismatch_diagnosis", {}))
+    mismatch_notes = list(mismatch.get("notes", []))
+    if mismatch_notes:
+        lines.extend(
+            [
+                "",
+                "## Mismatch Diagnosis",
+                f"- {' | '.join([str(note) for note in mismatch_notes])}",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 

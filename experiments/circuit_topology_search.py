@@ -14,11 +14,13 @@ from sce_photonics.adapters.sce_adapter import analyze_features
 from sce_photonics.circuits.components import Coupler, Detector, PhaseShifter, Resonator, Splitter, Waveguide
 from sce_photonics.circuits.graph import PhotonicCircuitGraph
 from sce_photonics.circuits.simulation import circuit_metrics_to_feature_map, compute_circuit_metrics
+from sce_photonics.validation.simulation_bridge import simulate_and_classify_from_circuit
 from sce_photonics.validation.validator import compare_predictions
 
 VALID_TARGET_REGIMES = {"any", "unity_like", "boundary_like", "fragmentation_like"}
 VALID_GENERATOR_BIASES = {"random", "coherent", "boundary", "fragmented", "motif_guided"}
 VALID_MOTIF_TYPES = {"hub_like", "mesh_like", "ring_like", "chain_like", "sparse_random", "dense_random"}
+VALID_RANK_BY = {"photonic", "combined", "validated"}
 
 
 def _component_builder(component_type: str):
@@ -401,6 +403,72 @@ def compute_topology_motif_summary(rows_with_graph: list[dict[str, object]], mot
     }
 
 
+def _normalize_regime_label(value: object) -> str:
+    label = str(value or "unknown").strip().lower()
+    mapping = {
+        "unity_like": "unity",
+        "boundary_like": "boundary",
+        "fragmentation_like": "fragmentation",
+    }
+    return mapping.get(label, label)
+
+
+def _build_mismatch_diagnosis(
+    best_row: dict[str, object],
+    best_graph: PhotonicCircuitGraph | None,
+    simulation_result: dict[str, object],
+) -> dict[str, object]:
+    notes: list[str] = []
+    types: list[str] = []
+    field_metrics = dict(simulation_result.get("field_metrics", {}))
+    phase_disorder = float(field_metrics.get("phase_gradient_disorder", 0.0))
+    peak_concentration = float(field_metrics.get("peak_concentration", 0.0))
+    graph_avg_coupling = float(best_row.get("average_coupling", 0.0))
+    graph_avg_loss = float(best_row.get("average_loss", 0.0))
+    photonic_norm = _normalize_regime_label(best_row.get("photonic_regime", "unknown"))
+    sce_norm = _normalize_regime_label(best_row.get("sce_regime", "unknown"))
+    simulation_norm = _normalize_regime_label(simulation_result.get("simulation_regime", "unknown"))
+
+    motif_label = "unknown"
+    if best_graph is not None:
+        try:
+            motif_label = classify_graph_motif(best_graph)
+        except Exception:
+            motif_label = "unknown"
+
+    if graph_avg_coupling >= 0.75 and phase_disorder >= 0.45:
+        types.append("high_coupling_high_phase_disorder")
+        notes.append("High graph coupling but high field phase disorder indicates coherence loss after graph-to-field projection.")
+    if graph_avg_loss <= 0.15 and simulation_norm == "fragmentation":
+        types.append("low_loss_fragmented_field")
+        notes.append("Low graph loss with fragmented simulated field suggests phase-driven disorder dominates over attenuation.")
+    if motif_label == "hub_like" and peak_concentration >= 0.01 and phase_disorder >= 0.40:
+        types.append("hub_concentrated_phase_divergent")
+        notes.append("Hub-like topology creates concentrated yet phase-divergent source superposition in field simulation.")
+    if photonic_norm == "boundary" and simulation_norm == "fragmentation":
+        types.append("boundary_vs_fragmented")
+        notes.append("Topology-level boundary-like classification diverges from fragmentation-like optical field behavior.")
+    if sce_norm == "boundary" and simulation_norm == "fragmentation":
+        types.append("sce_boundary_vs_sim_fragmented")
+        notes.append("SCE boundary prediction disagrees with fragmentation-like simulation regime.")
+    if simulation_norm != "unknown" and (photonic_norm != simulation_norm or sce_norm != simulation_norm):
+        types.append("regime_mismatch_general")
+        notes.append("Regime mismatch detected between graph-level inference and field-level simulation.")
+
+    if not notes:
+        types.append("none")
+        notes.append("No strong graph-vs-field mismatch rule was triggered.")
+
+    return {
+        "graph_regime": str(best_row.get("photonic_regime", "unknown")),
+        "sce_regime": str(best_row.get("sce_regime", "unknown")),
+        "simulation_regime": str(simulation_result.get("simulation_regime", "unknown")),
+        "graph_motif": motif_label,
+        "types": types,
+        "notes": notes,
+    }
+
+
 def run_search(
     num_circuits: int = 200,
     seed: int = 6060,
@@ -409,6 +477,7 @@ def run_search(
     target_regime: str = "any",
     generator_bias: str = "random",
     motif_type: str = "hub_like",
+    rank_by: str = "photonic",
 ) -> list[dict[str, object]]:
     if target_regime not in VALID_TARGET_REGIMES:
         raise ValueError(f"Unsupported target_regime: {target_regime}")
@@ -416,6 +485,8 @@ def run_search(
         raise ValueError(f"Unsupported generator_bias: {generator_bias}")
     if motif_type not in VALID_MOTIF_TYPES:
         raise ValueError(f"Unsupported motif_type: {motif_type}")
+    if rank_by not in VALID_RANK_BY:
+        raise ValueError(f"Unsupported rank_by: {rank_by}")
 
     rng = np.random.default_rng(seed)
     rows: list[dict[str, object]] = []
@@ -441,6 +512,41 @@ def run_search(
         sce_confidence = float(analysis.get("metrics", {}).get("confidence", 0.0))
         photonic_confidence = float(analysis.get("photonic_confidence", 0.0))
         combined_confidence = 0.5 * (sce_confidence + photonic_confidence)
+        simulation_regime = "not_run"
+        simulation_confidence = 0.0
+        validation_score = 0.0
+        mismatch_diagnosis_summary = ""
+        mismatch_types = ""
+        graph_motif = "unknown"
+        if rank_by == "validated":
+            simulation_result = simulate_and_classify_from_circuit(circuit)
+            simulation_regime = str(simulation_result.get("simulation_regime", "unknown"))
+            simulation_confidence = float(simulation_result.get("simulation_confidence", 0.0))
+            validation = compare_predictions(
+                photonic_result={
+                    "photonic_regime": str(analysis.get("photonic_regime", "boundary_like")),
+                    "photonic_confidence": photonic_confidence,
+                },
+                sce_result={
+                    "sce_regime": str(analysis.get("regime", "unknown")),
+                    "sce_confidence": sce_confidence,
+                },
+                simulation_result=simulation_result,
+            )
+            validation_score = float(validation.get("validation_score", 0.0))
+            mismatch = _build_mismatch_diagnosis(
+                best_row={
+                    "photonic_regime": str(analysis.get("photonic_regime", "unknown")),
+                    "sce_regime": str(analysis.get("regime", "unknown")),
+                    "average_coupling": float(metrics.average_coupling),
+                    "average_loss": float(metrics.average_loss),
+                },
+                best_graph=circuit,
+                simulation_result=simulation_result,
+            )
+            mismatch_diagnosis_summary = " | ".join([str(item) for item in mismatch.get("notes", [])])
+            mismatch_types = ",".join([str(item) for item in mismatch.get("types", [])])
+            graph_motif = str(mismatch.get("graph_motif", "unknown"))
 
         rows.append(
             {
@@ -463,6 +569,12 @@ def run_search(
                 "photonic_confidence": photonic_confidence,
                 "photonic_policy_reason": str(analysis.get("photonic_policy_reason", "")),
                 "combined_confidence": combined_confidence,
+                "validation_score": validation_score,
+                "simulation_regime": simulation_regime,
+                "simulation_confidence": simulation_confidence,
+                "mismatch_diagnosis_summary": mismatch_diagnosis_summary,
+                "mismatch_types": mismatch_types,
+                "graph_motif": graph_motif,
                 "sce_input_faces": int(predictor.get("faces", 0)),
                 "sce_input_geometry": str(predictor.get("geometry", "")),
                 "sce_input_mutation": float(predictor.get("mutation", 0.0)),
@@ -473,12 +585,21 @@ def run_search(
                 "target_regime": target_regime,
                 "generator_bias": generator_bias,
                 "motif_type": motif_type,
+                "rank_by": rank_by,
             }
         )
+
+    if rank_by == "combined":
+        score_key = "combined_confidence"
+    elif rank_by == "validated":
+        score_key = "validation_score"
+    else:
+        score_key = "photonic_confidence"
 
     if target_regime == "any":
         rows.sort(
             key=lambda row: (
+                float(row[score_key]),
                 float(row["photonic_confidence"]),
                 float(row["combined_confidence"]),
                 float(row["sce_confidence"]),
@@ -489,6 +610,7 @@ def run_search(
         rows.sort(
             key=lambda row: (
                 1 if str(row["photonic_regime"]) == target_regime else 0,
+                float(row[score_key]),
                 float(row["photonic_confidence"]),
                 float(row["combined_confidence"]),
                 float(row["sce_confidence"]),
@@ -503,11 +625,77 @@ def run_search(
     return rows
 
 
+def _build_validated_diagnostics(rows: list[dict[str, object]]) -> dict[str, object]:
+    if not rows:
+        return {
+            "top_10_by_validation_score": [],
+            "count_by_simulation_regime": {},
+            "count_by_mismatch_type": {},
+            "average_validation_score_by_motif_type": {},
+        }
+
+    sorted_rows = sorted(
+        rows,
+        key=lambda row: (
+            float(row.get("validation_score", 0.0)),
+            float(row.get("photonic_confidence", 0.0)),
+            float(row.get("combined_confidence", 0.0)),
+        ),
+        reverse=True,
+    )
+
+    top_10 = []
+    for row in sorted_rows[:10]:
+        top_10.append(
+            {
+                "circuit_id": str(row.get("circuit_id", "")),
+                "photonic_regime": str(row.get("photonic_regime", "unknown")),
+                "photonic_confidence": float(row.get("photonic_confidence", 0.0)),
+                "sce_regime": str(row.get("sce_regime", "unknown")),
+                "sce_confidence": float(row.get("sce_confidence", 0.0)),
+                "simulation_regime": str(row.get("simulation_regime", "unknown")),
+                "simulation_confidence": float(row.get("simulation_confidence", 0.0)),
+                "validation_score": float(row.get("validation_score", 0.0)),
+                "mismatch_diagnosis_summary": str(row.get("mismatch_diagnosis_summary", "")),
+                "component_count": int(row.get("component_count", 0)),
+                "connection_count": int(row.get("connection_count", 0)),
+                "edge_density": float(row.get("edge_density", 0.0)),
+            }
+        )
+
+    by_simulation_regime: Counter[str] = Counter()
+    by_mismatch_type: Counter[str] = Counter()
+    by_motif_scores: dict[str, list[float]] = {}
+    for row in rows:
+        by_simulation_regime[str(row.get("simulation_regime", "unknown"))] += 1
+        mismatch_types = [item.strip() for item in str(row.get("mismatch_types", "")).split(",") if item.strip()]
+        if not mismatch_types:
+            mismatch_types = ["none"]
+        for label in mismatch_types:
+            by_mismatch_type[label] += 1
+        motif_label = str(row.get("motif_type", "unknown"))
+        by_motif_scores.setdefault(motif_label, []).append(float(row.get("validation_score", 0.0)))
+
+    avg_validation_by_motif = {
+        key: float(np.mean(values))
+        for key, values in sorted(by_motif_scores.items())
+        if values
+    }
+
+    return {
+        "top_10_by_validation_score": top_10,
+        "count_by_simulation_regime": dict(by_simulation_regime),
+        "count_by_mismatch_type": dict(by_mismatch_type),
+        "average_validation_score_by_motif_type": avg_validation_by_motif,
+    }
+
+
 def _build_report(
     rows: list[dict[str, object]],
     num_circuits: int,
     seed: int,
     sce_mode: str,
+    rank_by: str,
     output_csv: Path,
     target_regime: str,
     generator_bias: str,
@@ -518,6 +706,8 @@ def _build_report(
     gds_export_summary: dict[str, object],
     validation_summary: dict[str, object],
     validation_summary_path: Path,
+    validated_diagnostics: dict[str, object] | None = None,
+    validated_diagnostics_path: Path | None = None,
 ) -> str:
     if not rows:
         return "# Circuit Topology Search Report\n\nNo rows produced.\n"
@@ -533,6 +723,7 @@ def _build_report(
         f"- Num circuits: `{num_circuits}`",
         f"- Seed: `{seed}`",
         f"- SCE mode: `{sce_mode}`",
+        f"- Ranking mode: `{rank_by}`",
         f"- Target regime: `{target_regime}`",
         f"- Generator bias: `{generator_bias}`",
         f"- Motif type: `{motif_type}`",
@@ -554,6 +745,7 @@ def _build_report(
         f"- photonic_regime/confidence: `{best['photonic_regime']}` / `{float(best['photonic_confidence']):.4f}`",
         f"- sce_regime/confidence: `{best['sce_regime']}` / `{float(best['sce_confidence']):.4f}`",
         f"- combined_confidence: `{float(best['combined_confidence']):.4f}`",
+        f"- validation_score: `{float(best.get('validation_score', 0.0)):.4f}`",
         f"- component_count: `{best['component_count']}`",
         f"- connection_count: `{best['connection_count']}`",
         f"- edge_density: `{float(best['edge_density']):.4f}`",
@@ -608,6 +800,16 @@ def _build_report(
             f"{row['sce_regime']} | {float(row['sce_confidence']):.4f} | {float(row['combined_confidence']):.4f} | "
             f"{row['component_count']} | {row['connection_count']} |"
         )
+    avg_validation_score = float(np.mean([float(row.get("validation_score", 0.0)) for row in rows])) if rows else 0.0
+    max_validation_score = float(np.max([float(row.get("validation_score", 0.0)) for row in rows])) if rows else 0.0
+    lines.extend(
+        [
+            "",
+            "## Validation Score Stats",
+            f"- average validation score: `{avg_validation_score:.4f}`",
+            f"- max validation score: `{max_validation_score:.4f}`",
+        ]
+    )
     lines.extend(["", "## Visualization Files"])
     if visualization_paths:
         for path in visualization_paths:
@@ -672,6 +874,54 @@ def _build_report(
     lines.append(f"- confidence_gap: `{float(validation_summary.get('confidence_gap', 0.0)):.4f}`")
     lines.append(f"- validation_score: `{float(validation_summary.get('validation_score', 0.0)):.4f}`")
     lines.append(f"- notes: {validation_summary.get('notes', '')}")
+    graph_metrics = dict(validation_summary.get("graph_metrics", {}))
+    if graph_metrics:
+        lines.append(
+            f"- graph_metrics: coupling={float(graph_metrics.get('average_coupling', 0.0)):.4f}, "
+            f"loss={float(graph_metrics.get('average_loss', 0.0)):.4f}, "
+            f"phase_variance={float(graph_metrics.get('phase_variance', 0.0)):.4f}"
+        )
+    simulation_metrics = dict(validation_summary.get("simulation_metrics", {}))
+    if simulation_metrics:
+        lines.append(
+            f"- simulation_metrics: phase_gradient_disorder={float(simulation_metrics.get('phase_gradient_disorder', 0.0)):.4f}, "
+            f"spectral_entropy={float(simulation_metrics.get('spectral_entropy', 0.0)):.4f}, "
+            f"integration_score={float(simulation_metrics.get('integration_score', 0.0)):.4f}"
+        )
+    mismatch = dict(validation_summary.get("mismatch_diagnosis", {}))
+    mismatch_notes = list(mismatch.get("notes", []))
+    if mismatch_notes:
+        lines.append(f"- mismatch_diagnosis: {' | '.join([str(item) for item in mismatch_notes])}")
+
+    if validated_diagnostics is not None and validated_diagnostics_path is not None:
+        top_validated = list(validated_diagnostics.get("top_10_by_validation_score", []))
+        lines.extend(["", "## Validated Ranking Diagnostics"])
+        lines.append(f"- diagnostics JSON: `{validated_diagnostics_path.as_posix()}`")
+        lines.extend(
+            [
+                "",
+                "### Top 10 by Validation Score",
+                "",
+                "| rank | circuit_id | photonic (regime/conf) | sce (regime/conf) | simulation (regime/conf) | validation_score | mismatch | components | connections | edge_density |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for rank, row in enumerate(top_validated, start=1):
+            lines.append(
+                f"| {rank} | {row.get('circuit_id')} | {row.get('photonic_regime')}/{float(row.get('photonic_confidence', 0.0)):.3f} | "
+                f"{row.get('sce_regime')}/{float(row.get('sce_confidence', 0.0)):.3f} | "
+                f"{row.get('simulation_regime')}/{float(row.get('simulation_confidence', 0.0)):.3f} | "
+                f"{float(row.get('validation_score', 0.0)):.4f} | {str(row.get('mismatch_diagnosis_summary', '')).replace('|', '/')} | "
+                f"{row.get('component_count')} | {row.get('connection_count')} | {float(row.get('edge_density', 0.0)):.4f} |"
+            )
+
+        count_by_simulation_regime = dict(validated_diagnostics.get("count_by_simulation_regime", {}))
+        count_by_mismatch_type = dict(validated_diagnostics.get("count_by_mismatch_type", {}))
+        avg_by_motif = dict(validated_diagnostics.get("average_validation_score_by_motif_type", {}))
+        lines.extend(["", "### Aggregate Mismatch Stats"])
+        lines.append(f"- count by simulation_regime: `{json.dumps(count_by_simulation_regime, sort_keys=True)}`")
+        lines.append(f"- count by mismatch type: `{json.dumps(count_by_mismatch_type, sort_keys=True)}`")
+        lines.append(f"- average validation_score by motif type: `{json.dumps(avg_by_motif, sort_keys=True)}`")
     return "\n".join(lines) + "\n"
 
 
@@ -684,6 +934,7 @@ def run_experiment(
     target_regime: str = "any",
     generator_bias: str = "random",
     motif_type: str = "hub_like",
+    rank_by: str = "photonic",
     top_n_visualizations: int = 10,
     motif_top_n: int = 10,
     export_gds: bool = False,
@@ -697,6 +948,7 @@ def run_experiment(
         target_regime=target_regime,
         generator_bias=generator_bias,
         motif_type=motif_type,
+        rank_by=rank_by,
     )
     visualization_dir = output_csv.with_name(f"{output_csv.stem}_top")
     visualization_paths = save_top_ranked_visualizations(
@@ -737,6 +989,7 @@ def run_experiment(
     validation_summary_path.parent.mkdir(parents=True, exist_ok=True)
     if rows:
         best = rows[0]
+        best_graph: PhotonicCircuitGraph | None = None
         photonic_result = {
             "photonic_regime": str(best.get("photonic_regime", "unknown")),
             "photonic_confidence": float(best.get("photonic_confidence", 0.0)),
@@ -746,14 +999,40 @@ def run_experiment(
             "sce_confidence": float(best.get("sce_confidence", 0.0)),
             "sce_behavior": str(best.get("sce_behavior", "unknown")),
         }
-        simulation_result = {
-            "simulation_regime": str(best.get("photonic_regime", "unknown")),
-            "simulation_confidence": float(best.get("photonic_confidence", 0.0)),
-            "backend": "placeholder_simulation",
-        }
+        try:
+            best_payload = json.loads(str(best["circuit_graph_json"]))
+            best_graph = _deserialize_circuit_graph(best_payload)
+            simulation_result = simulate_and_classify_from_circuit(best_graph)
+        except Exception as exc:
+            simulation_result = {
+                "simulation_regime": str(best.get("photonic_regime", "unknown")),
+                "simulation_confidence": float(best.get("photonic_confidence", 0.0)),
+                "simulation_metrics": {"error": str(exc)},
+                "backend": "fallback_from_best_row",
+            }
         validation_summary = compare_predictions(
             photonic_result=photonic_result,
             sce_result=sce_result,
+            simulation_result=simulation_result,
+        )
+        validation_summary["graph_metrics"] = {
+            "component_count": int(best.get("component_count", 0)),
+            "connection_count": int(best.get("connection_count", 0)),
+            "edge_density": float(best.get("edge_density", 0.0)),
+            "average_loss": float(best.get("average_loss", 0.0)),
+            "average_coupling": float(best.get("average_coupling", 0.0)),
+            "phase_variance": float(best.get("phase_variance", 0.0)),
+        }
+        validation_summary["source_count"] = int(simulation_result.get("source_count", 0))
+        validation_summary["generated_sources"] = list(simulation_result.get("generated_sources", []))
+        validation_summary["field_metrics"] = dict(simulation_result.get("field_metrics", {}))
+        validation_summary["simulation_metrics"] = dict(simulation_result.get("simulation_metrics", {}))
+        validation_summary["graph_to_field_mapping_notes"] = list(
+            simulation_result.get("graph_to_field_mapping_notes", [])
+        )
+        validation_summary["mismatch_diagnosis"] = _build_mismatch_diagnosis(
+            best_row=best,
+            best_graph=best_graph,
             simulation_result=simulation_result,
         )
     else:
@@ -762,7 +1041,21 @@ def run_experiment(
             sce_result={"sce_regime": "unknown", "sce_confidence": 0.0},
             simulation_result=None,
         )
+        validation_summary["graph_metrics"] = {}
+        validation_summary["source_count"] = 0
+        validation_summary["generated_sources"] = []
+        validation_summary["field_metrics"] = {}
+        validation_summary["simulation_metrics"] = {}
+        validation_summary["graph_to_field_mapping_notes"] = []
+        validation_summary["mismatch_diagnosis"] = {"notes": ["No best topology available for diagnosis."]}
     validation_summary_path.write_text(json.dumps(validation_summary, indent=2), encoding="utf-8")
+
+    validated_diagnostics_path = output_csv.with_name(f"{output_csv.stem}_validated_diagnostics.json")
+    validated_diagnostics: dict[str, object] | None = None
+    if rank_by == "validated":
+        validated_diagnostics = _build_validated_diagnostics(rows)
+        validated_diagnostics_path.parent.mkdir(parents=True, exist_ok=True)
+        validated_diagnostics_path.write_text(json.dumps(validated_diagnostics, indent=2), encoding="utf-8")
 
     csv_rows: list[dict[str, object]] = []
     for row in rows:
@@ -779,6 +1072,7 @@ def run_experiment(
             num_circuits=num_circuits,
             seed=seed,
             sce_mode=sce_mode,
+            rank_by=rank_by,
             output_csv=output_csv,
             target_regime=target_regime,
             generator_bias=generator_bias,
@@ -789,6 +1083,8 @@ def run_experiment(
             gds_export_summary=gds_export_summary,
             validation_summary=validation_summary,
             validation_summary_path=validation_summary_path,
+            validated_diagnostics=validated_diagnostics,
+            validated_diagnostics_path=validated_diagnostics_path if validated_diagnostics is not None else None,
         ),
         encoding="utf-8",
     )
@@ -805,6 +1101,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-regime", type=str, choices=sorted(VALID_TARGET_REGIMES), default="any")
     parser.add_argument("--generator-bias", type=str, choices=sorted(VALID_GENERATOR_BIASES), default="random")
     parser.add_argument("--motif-type", type=str, choices=sorted(VALID_MOTIF_TYPES), default="hub_like")
+    parser.add_argument("--rank-by", type=str, choices=sorted(VALID_RANK_BY), default="photonic")
     parser.add_argument("--motif-top-n", type=int, default=10)
     parser.add_argument("--export-gds", action="store_true")
     parser.add_argument("--gds-output", type=Path)
@@ -824,6 +1121,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_regime=args.target_regime,
         generator_bias=args.generator_bias,
         motif_type=args.motif_type,
+        rank_by=args.rank_by,
         motif_top_n=args.motif_top_n,
         export_gds=args.export_gds,
         gds_output=args.gds_output,
