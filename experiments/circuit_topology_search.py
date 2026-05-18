@@ -304,6 +304,8 @@ def _deserialize_circuit_graph(payload: dict[str, object]) -> PhotonicCircuitGra
 
 
 def _draw_circuit_graph(circuit: PhotonicCircuitGraph, output_path: Path, layout_seed: int) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import networkx as nx
 
@@ -512,6 +514,7 @@ def run_search(
     generator_bias: str = "random",
     motif_type: str = "hub_like",
     rank_by: str = "photonic",
+    translation_profile: str = "coherence_preserving",
 ) -> list[dict[str, object]]:
     if target_regime not in VALID_TARGET_REGIMES:
         raise ValueError(f"Unsupported target_regime: {target_regime}")
@@ -553,7 +556,10 @@ def run_search(
         mismatch_types = ""
         graph_motif = "unknown"
         if rank_by == "validated":
-            simulation_result = simulate_and_classify_from_circuit(circuit)
+            simulation_result = simulate_and_classify_from_circuit(
+                circuit,
+                translation_profile=translation_profile,
+            )
             simulation_regime = str(simulation_result.get("simulation_regime", "unknown"))
             simulation_confidence = float(simulation_result.get("simulation_confidence", 0.0))
             validation = compare_predictions(
@@ -609,6 +615,7 @@ def run_search(
                 "mismatch_diagnosis_summary": mismatch_diagnosis_summary,
                 "mismatch_types": mismatch_types,
                 "graph_motif": graph_motif,
+                "translation_profile": translation_profile,
                 "sce_input_faces": int(predictor.get("faces", 0)),
                 "sce_input_geometry": str(predictor.get("geometry", "")),
                 "sce_input_mutation": float(predictor.get("mutation", 0.0)),
@@ -751,6 +758,7 @@ def _build_report(
     validated_diagnostics: dict[str, object] | None = None,
     validated_diagnostics_path: Path | None = None,
     simulation_aligned_summary: dict[str, object] | None = None,
+    translation_profile_summary: dict[str, object] | None = None,
 ) -> str:
     if not rows:
         return "# Circuit Topology Search Report\n\nNo rows produced.\n"
@@ -956,6 +964,28 @@ def _build_report(
             f"- delta primary score (aligned - baseline): `{float(simulation_aligned_summary.get('delta_primary_score', 0.0)):.4f}`"
         )
 
+    if translation_profile_summary is not None:
+        lines.extend(["", "## Translation Profile Comparison"])
+        lines.append(f"- active translation_profile: `{translation_profile_summary.get('active_profile', 'unknown')}`")
+        lines.append(
+            f"- active best validation_score: `{float(translation_profile_summary.get('active_best_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- baseline(default) best validation_score: `{float(translation_profile_summary.get('baseline_best_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- delta best validation_score (active - baseline): `{float(translation_profile_summary.get('delta_best_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- active avg validation_score: `{float(translation_profile_summary.get('active_avg_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- baseline(default) avg validation_score: `{float(translation_profile_summary.get('baseline_avg_validation_score', 0.0)):.4f}`"
+        )
+        lines.append(
+            f"- delta avg validation_score (active - baseline): `{float(translation_profile_summary.get('delta_avg_validation_score', 0.0)):.4f}`"
+        )
+
     if validated_diagnostics is not None and validated_diagnostics_path is not None:
         top_validated = list(validated_diagnostics.get("top_10_by_validation_score", []))
         lines.extend(["", "## Validated Ranking Diagnostics"])
@@ -998,6 +1028,7 @@ def run_experiment(
     generator_bias: str = "random",
     motif_type: str = "hub_like",
     rank_by: str = "photonic",
+    translation_profile: str = "coherence_preserving",
     top_n_visualizations: int = 10,
     motif_top_n: int = 10,
     export_gds: bool = False,
@@ -1012,6 +1043,7 @@ def run_experiment(
         generator_bias=generator_bias,
         motif_type=motif_type,
         rank_by=rank_by,
+        translation_profile=translation_profile,
     )
     visualization_dir = output_csv.with_name(f"{output_csv.stem}_top")
     visualization_paths = save_top_ranked_visualizations(
@@ -1065,13 +1097,17 @@ def run_experiment(
         try:
             best_payload = json.loads(str(best["circuit_graph_json"]))
             best_graph = _deserialize_circuit_graph(best_payload)
-            simulation_result = simulate_and_classify_from_circuit(best_graph)
+            simulation_result = simulate_and_classify_from_circuit(
+                best_graph,
+                translation_profile=translation_profile,
+            )
         except Exception as exc:
             simulation_result = {
                 "simulation_regime": str(best.get("photonic_regime", "unknown")),
                 "simulation_confidence": float(best.get("photonic_confidence", 0.0)),
-                "simulation_metrics": {"error": str(exc)},
-                "backend": "fallback_from_best_row",
+            "simulation_metrics": {"error": str(exc)},
+            "backend": "fallback_from_best_row",
+            "translation_profile": translation_profile,
             }
         validation_summary = compare_predictions(
             photonic_result=photonic_result,
@@ -1131,6 +1167,7 @@ def run_experiment(
             generator_bias="motif_guided",
             motif_type=motif_type,
             rank_by=rank_by,
+            translation_profile=translation_profile,
         )
         aligned_best = rows[0]
         baseline_best = baseline_rows[0] if baseline_rows else {}
@@ -1146,6 +1183,38 @@ def run_experiment(
             },
             "delta_primary_score": _primary_score_for_rank_by(aligned_best, rank_by=rank_by)
             - (_primary_score_for_rank_by(baseline_best, rank_by=rank_by) if baseline_best else 0.0),
+        }
+
+    translation_profile_summary: dict[str, object] | None = None
+    if rank_by == "validated" and rows and str(translation_profile).strip().lower() == "coherence_preserving":
+        baseline_default_rows = run_search(
+            num_circuits=num_circuits,
+            seed=seed,
+            sce_mode=sce_mode,
+            adapter_profile=adapter_profile,
+            target_regime=target_regime,
+            generator_bias=generator_bias,
+            motif_type=motif_type,
+            rank_by=rank_by,
+            translation_profile="default",
+        )
+        active_best_validation = float(rows[0].get("validation_score", 0.0))
+        baseline_best_validation = float(baseline_default_rows[0].get("validation_score", 0.0)) if baseline_default_rows else 0.0
+        active_avg_validation = float(np.mean([float(item.get("validation_score", 0.0)) for item in rows])) if rows else 0.0
+        baseline_avg_validation = (
+            float(np.mean([float(item.get("validation_score", 0.0)) for item in baseline_default_rows]))
+            if baseline_default_rows
+            else 0.0
+        )
+        translation_profile_summary = {
+            "active_profile": "coherence_preserving",
+            "baseline_profile": "default",
+            "active_best_validation_score": active_best_validation,
+            "baseline_best_validation_score": baseline_best_validation,
+            "delta_best_validation_score": active_best_validation - baseline_best_validation,
+            "active_avg_validation_score": active_avg_validation,
+            "baseline_avg_validation_score": baseline_avg_validation,
+            "delta_avg_validation_score": active_avg_validation - baseline_avg_validation,
         }
 
     csv_rows: list[dict[str, object]] = []
@@ -1177,6 +1246,7 @@ def run_experiment(
             validated_diagnostics=validated_diagnostics,
             validated_diagnostics_path=validated_diagnostics_path if validated_diagnostics is not None else None,
             simulation_aligned_summary=simulation_aligned_summary,
+            translation_profile_summary=translation_profile_summary,
         ),
         encoding="utf-8",
     )
@@ -1194,6 +1264,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--generator-bias", type=str, choices=sorted(VALID_GENERATOR_BIASES), default="random")
     parser.add_argument("--motif-type", type=str, choices=sorted(VALID_MOTIF_TYPES), default="hub_like")
     parser.add_argument("--rank-by", type=str, choices=sorted(VALID_RANK_BY), default="photonic")
+    parser.add_argument("--translation-profile", type=str, choices=["default", "coherence_preserving"], default="coherence_preserving")
     parser.add_argument("--motif-top-n", type=int, default=10)
     parser.add_argument("--export-gds", action="store_true")
     parser.add_argument("--gds-output", type=Path)
@@ -1214,6 +1285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         generator_bias=args.generator_bias,
         motif_type=args.motif_type,
         rank_by=args.rank_by,
+        translation_profile=args.translation_profile,
         motif_top_n=args.motif_top_n,
         export_gds=args.export_gds,
         gds_output=args.gds_output,

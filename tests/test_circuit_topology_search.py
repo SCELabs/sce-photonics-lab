@@ -302,7 +302,8 @@ def test_gds_export_path_logic_and_report_when_gdsfactory_missing(monkeypatch) -
 
 
 def test_validation_mismatch_notes_appear_when_simulation_disagrees(monkeypatch) -> None:
-    def _forced_simulation(_graph):
+    def _forced_simulation(_graph, translation_profile="coherence_preserving"):
+        _ = translation_profile
         return {
             "simulation_regime": "fragmentation_like",
             "simulation_confidence": 0.88,

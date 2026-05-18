@@ -98,9 +98,128 @@ def _field_sources_from_graph(graph: PhotonicCircuitGraph) -> list[WaveSource]:
     return sources
 
 
-def simulate_and_classify_from_circuit(graph: PhotonicCircuitGraph) -> dict[str, Any]:
+def _is_boundary_like_graph(graph: PhotonicCircuitGraph) -> bool:
+    components = graph.components()
+    connections = graph.connections()
+    if len(components) < 2:
+        return False
+    max_edges = len(components) * (len(components) - 1)
+    edge_density = (len(connections) / max_edges) if max_edges > 0 else 0.0
+    couplings = [float(edge.coupling) for edge in connections]
+    losses = [float(edge.loss) for edge in connections]
+    avg_coupling = float(np.mean(couplings)) if couplings else 0.0
+    avg_loss = float(np.mean(losses)) if losses else 0.0
+    return (
+        0.10 <= edge_density <= 0.30
+        and 0.50 <= avg_coupling <= 0.85
+        and avg_loss <= 0.30
+    )
+
+
+def _correlated_phases_from_connectivity(graph: PhotonicCircuitGraph, component_ids: list[str]) -> dict[str, float]:
+    adjacency: dict[str, list[tuple[str, float]]] = {component_id: [] for component_id in component_ids}
+    for edge in graph.connections():
+        phase = float(edge.phase_shift)
+        adjacency.setdefault(edge.source_id, []).append((edge.target_id, phase))
+        adjacency.setdefault(edge.target_id, []).append((edge.source_id, phase))
+
+    degree = {component_id: len(adjacency.get(component_id, [])) for component_id in component_ids}
+    anchor = max(component_ids, key=lambda item: (degree.get(item, 0), -component_ids.index(item)))
+    correlated: dict[str, float] = {anchor: 0.0}
+    queue = [anchor]
+    visited = {anchor}
+
+    while queue:
+        parent = queue.pop(0)
+        parent_phase = float(correlated[parent])
+        neighbors = sorted(adjacency.get(parent, []), key=lambda item: item[0])
+        for neighbor, edge_phase in neighbors:
+            if neighbor in visited:
+                continue
+            propagated = parent_phase + 0.30 * float(np.tanh(edge_phase))
+            correlated[neighbor] = propagated
+            visited.add(neighbor)
+            queue.append(neighbor)
+
+    for component_id in component_ids:
+        correlated.setdefault(component_id, 0.0)
+
+    smoothed: dict[str, float] = {}
+    for component_id in component_ids:
+        local = correlated[component_id]
+        neighbor_nodes = [node for node, _ in adjacency.get(component_id, [])]
+        if neighbor_nodes:
+            neighbor_mean = float(np.mean([correlated.get(node, 0.0) for node in neighbor_nodes]))
+            local = 0.65 * local + 0.35 * neighbor_mean
+        smoothed[component_id] = local
+    return smoothed
+
+
+def _field_sources_from_graph_coherence_preserving(graph: PhotonicCircuitGraph) -> list[WaveSource]:
+    components = sorted(graph.components(), key=lambda item: item.component_id)
+    connections = graph.connections()
+    if not components:
+        return [WaveSource(x=0.0, y=0.0, amplitude=1.0, phase=0.0, wavelength=1.55)]
+
+    outgoing: dict[str, list[float]] = {component.component_id: [] for component in components}
+    phase_terms: dict[str, list[float]] = {component.component_id: [] for component in components}
+    for edge in connections:
+        outgoing.setdefault(edge.source_id, []).append(float(edge.coupling))
+        phase_terms.setdefault(edge.source_id, []).append(float(edge.phase_shift))
+        phase_terms.setdefault(edge.target_id, []).append(float(edge.phase_shift))
+
+    component_ids = [component.component_id for component in components]
+    correlated_phases = _correlated_phases_from_connectivity(graph, component_ids)
+    low_disorder = _is_boundary_like_graph(graph)
+    phase_clip = 0.85 if low_disorder else 1.40
+    phase_index_scale = 0.06 if low_disorder else 0.11
+    phase_edge_scale = 0.22 if low_disorder else 0.32
+
+    n = len(components)
+    radius = 1.5 + 0.18 * float(np.sqrt(max(n, 1)))
+    sources: list[WaveSource] = []
+    for idx, component in enumerate(components):
+        angle = (2.0 * np.pi * idx) / float(max(n, 1))
+        coupling_values = list(outgoing.get(component.component_id, []))
+        if not coupling_values:
+            coupling_values = [0.6]
+        mean_coupling = float(np.mean(coupling_values))
+        coupling_term = _clip01(mean_coupling)
+        amplitude = 0.60 + 0.45 * coupling_term
+
+        phase_values = list(phase_terms.get(component.component_id, []))
+        local_edge_phase = float(np.mean(phase_values)) if phase_values else 0.0
+        phase = (
+            float(correlated_phases.get(component.component_id, 0.0))
+            + phase_edge_scale * local_edge_phase
+            + phase_index_scale * float(idx)
+        )
+        phase = float(np.clip(phase, -phase_clip, phase_clip))
+        wavelength = 1.55 + 0.5 * _type_wavelength_offset(component.component_type)
+
+        sources.append(
+            WaveSource(
+                x=float(radius * np.cos(angle)),
+                y=float(radius * np.sin(angle)),
+                amplitude=float(amplitude),
+                phase=phase,
+                wavelength=float(wavelength),
+            )
+        )
+    return sources
+
+
+def simulate_and_classify_from_circuit(
+    graph: PhotonicCircuitGraph,
+    translation_profile: str = "coherence_preserving",
+) -> dict[str, Any]:
     try:
-        sources = _field_sources_from_graph(graph)
+        selected_profile = str(translation_profile or "coherence_preserving").strip().lower()
+        if selected_profile == "coherence_preserving":
+            sources = _field_sources_from_graph_coherence_preserving(graph)
+        else:
+            selected_profile = "default"
+            sources = _field_sources_from_graph(graph)
         simulator = FieldSimulator2D(x_bounds=(-4.0, 4.0), y_bounds=(-4.0, 4.0), x_points=81, y_points=81)
         result = simulator.run(sources)
         metrics = compute_field_metrics(result.intensity, result.phase)
@@ -131,12 +250,21 @@ def simulate_and_classify_from_circuit(graph: PhotonicCircuitGraph) -> dict[str,
         mapping_notes = [
             "Components are mapped onto a deterministic circular source layout.",
             "Per-source amplitude follows mean outgoing coupling with safe defaults for sinks.",
-            "Per-source phase follows local edge phase statistics plus deterministic index offset.",
+            "Per-source phase follows the selected translation profile.",
             "Per-source wavelength uses component-type offsets around 1.55 microns.",
+            f"translation_profile={selected_profile}",
         ]
+        if selected_profile == "coherence_preserving":
+            mapping_notes.extend(
+                [
+                    "Connectivity-correlated phase propagation is used to reduce random phase spread.",
+                    "Boundary-like graphs use low-disorder phase initialization and tighter phase clipping.",
+                ]
+            )
         return {
             "simulation_regime": simulation_regime,
             "simulation_confidence": confidence,
+            "translation_profile": selected_profile,
             "source_count": len(generated_sources),
             "generated_sources": generated_sources,
             "field_metrics": field_metrics,
@@ -150,6 +278,7 @@ def simulate_and_classify_from_circuit(graph: PhotonicCircuitGraph) -> dict[str,
         return {
             "simulation_regime": "unknown",
             "simulation_confidence": 0.0,
+            "translation_profile": str(translation_profile or "coherence_preserving"),
             "source_count": 0,
             "generated_sources": [],
             "field_metrics": {

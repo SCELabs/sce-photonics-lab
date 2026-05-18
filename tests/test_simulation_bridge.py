@@ -36,7 +36,25 @@ def test_simulation_bridge_has_regime_and_bounded_confidence() -> None:
     assert isinstance(result["generated_sources"], list)
     assert isinstance(result["field_metrics"], dict)
     assert isinstance(result["graph_to_field_mapping_notes"], list)
+    assert result["translation_profile"] in {"default", "coherence_preserving"}
     assert 0.0 <= float(result["simulation_confidence"]) <= 1.0
+
+
+def test_coherence_preserving_reduces_phase_spread_vs_default() -> None:
+    graph = _build_graph()
+    default_result = simulation_bridge.simulate_and_classify_from_circuit(
+        graph,
+        translation_profile="default",
+    )
+    preserving_result = simulation_bridge.simulate_and_classify_from_circuit(
+        graph,
+        translation_profile="coherence_preserving",
+    )
+    default_phases = [float(item["phase"]) for item in default_result["generated_sources"]]
+    preserving_phases = [float(item["phase"]) for item in preserving_result["generated_sources"]]
+    default_spread = max(default_phases) - min(default_phases) if default_phases else 0.0
+    preserving_spread = max(preserving_phases) - min(preserving_phases) if preserving_phases else 0.0
+    assert preserving_spread <= default_spread + 1.0e-12
 
 
 def test_simulation_bridge_graceful_fallback_on_failure(monkeypatch) -> None:
@@ -45,7 +63,7 @@ def test_simulation_bridge_graceful_fallback_on_failure(monkeypatch) -> None:
     def _raise(*_args, **_kwargs):
         raise RuntimeError("forced failure")
 
-    monkeypatch.setattr(simulation_bridge, "_field_sources_from_graph", _raise)
+    monkeypatch.setattr(simulation_bridge, "_field_sources_from_graph_coherence_preserving", _raise)
     result = simulation_bridge.simulate_and_classify_from_circuit(graph)
     assert result["simulation_regime"] == "unknown"
     assert result["simulation_confidence"] == 0.0
